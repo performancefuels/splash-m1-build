@@ -199,6 +199,7 @@ constexpr uint64_t attentionOffset(DraftAttentionShape shape, uint32_t group, ui
 std::vector<uint16_t> runCase(MetalBackend &backend, const DraftAttentionPlan &plan,
                              const std::array<uint32_t, kLanes> &cacheLengths) {
   const uint32_t lanes = plan.lanes(), splits = plan.splits();
+  const DraftAttentionShape shape = plan.shape();
   Random random(0x5eed0000ULL + cacheLengths[0]);
   const uint64_t ringElements = ringElementsOf(shape);
   // The grouped-queries tensor is sized by the plan so the split partials
