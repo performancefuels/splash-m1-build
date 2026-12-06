@@ -41,11 +41,15 @@ private:
 };
 
 // A loaded vision tower: its weights, views of its image, the image's record
-// and the bytes its load allocated.
+// and the bytes its load allocated. A tower loaded on demand keeps the images
+// that hold it (`images`), released while no image is encoded, and the bytes
+// its restore takes (`plannedAllocatedBytes`).
 struct VisionTowerWeights final {
   ops::VisionWeights tensors;
   std::vector<WeightFileRecord> files;
+  std::shared_ptr<WeightImages> images;
   uint64_t actualAllocatedBytes = 0;
+  uint64_t plannedAllocatedBytes = 0;
 };
 
 // The tower's image, written from its upstream source.

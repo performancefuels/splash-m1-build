@@ -378,7 +378,8 @@ bool keepsFloor(const model::ModelLoadOptions &loaded, double share, const model
 // and gives memory back down to, the model plan's `floorShare` of its slots:
 // all of them in a store --expert-memory sizes.
 void reportStreamedStores(const model::LoadedModel &loaded, const model::StreamableWeights &streamable,
-                          const StreamedSetting &experts, const StreamedSetting &table, double floorShare) {
+                          const StreamedSetting &experts, const StreamedSetting &table, double floorShare,
+                          bool explicitFloor) {
   const auto automatic = [](const StreamedSetting &setting, std::string_view option, std::string_view beside) {
     return setting.mode == StreamedSetting::Mode::Auto
                ? std::string(", all that ") + std::string(option) + " auto leaves it beside " + std::string(beside)
@@ -406,8 +407,11 @@ void reportStreamedStores(const model::LoadedModel &loaded, const model::Streama
         sized ? ", the " + std::to_string(experts.bytes / kMiB) + " MiB --expert-memory sets" +
                     (stats.capBytes / kMiB != experts.bytes / kMiB ? " in whole slots and chunks" : "")
               : automatic(experts, "--expert-memory", "the floors and the KV kept resident");
-    const std::string floor = std::to_string(stats.floorBytes / kMiB) + " MiB, " +
-                              std::to_string(static_cast<int>(std::lround(floorShare * 100))) + "% of its slots";
+    const std::string floor = std::to_string(stats.floorBytes / kMiB) + " MiB" +
+                              (explicitFloor
+                                   ? " (--expert-floor)"
+                                   : ", " + std::to_string(static_cast<int>(std::lround(floorShare * 100))) +
+                                         "% of its slots");
     const std::string shrinks =
         stats.floorBytes < stats.capBytes
             ? "; it starts at its floor and grows toward its cap as memory allows; while memory is short it gives "
@@ -532,7 +536,7 @@ std::string startMemoryRefusal(std::string_view why) {
 void requireLoadedModel(const model::LoadedModel &loaded) {
   if (!loaded.targetActualAllocatedBytes() ||
       !loaded.draft.actualAllocatedBytes ||
-      (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes) ||
+      (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes && !loaded.vision.plannedAllocatedBytes) ||
       loaded.manifestFingerprintSha256.empty() ||
       loaded.targetManifestFingerprint().empty()) {
     throw std::invalid_argument(
@@ -871,6 +875,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .relaunchContextTokens = config.relaunchContext,
          .experts = {streamable.expertBytes, streamable.expertMinimumBytes, experts},
          .table = {streamable.tableBytes, streamable.tableMinimumBytes, table},
+         .expertFloorBytes = experts.mode == StreamedSetting::Mode::Loaded ? std::nullopt : config.expertFloor,
          .tableShareBytes = streamable.tableShareBytes,
          .hotCacheBytes = config.sparseKvMemory,
          .sparseKv = config.model.capabilities.sparseKv,
@@ -945,8 +950,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertMemoryBytes = plan.expertBytes,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
+                                   .expertAheadReaders = config.expertAheadReaders,
                                    .readers = readers,
-                                   .weights = config.weights};
+                                   .weights = config.weights,
+                                   .releaseVisionWeights = plan.expertBytes != 0};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.
@@ -968,6 +975,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                          "loads with the weights");
     reportIgnoredSetting("--expert-memory", config.expertMemory, streamable.expertBytes, config.model.name,
                          "routed experts", "load with their layers");
+    if (config.expertFloor)
+      reportIgnoredSetting("--expert-floor", {StreamedSetting::Mode::Size, *config.expertFloor},
+                           streamable.expertBytes, config.model.name, "routed experts", "load with their layers");
     // A table that may stream streams through its smallest row cache while
     // the target's files give its geometry.
     plannedTarget = model::plannedTargetGeometry(*backend, config.modelRoot, config.model,
@@ -1088,7 +1098,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     ModelMemoryFootprint footprint{
         loaded.targetActualAllocatedBytes(),
         loaded.draft.actualAllocatedBytes,
-        loaded.vision.actualAllocatedBytes,
+        loaded.vision.images ? (loaded.vision.images->released() ? 0 : loaded.vision.plannedAllocatedBytes)
+                             : loaded.vision.actualAllocatedBytes,
         streamed.plan && streamed.plan->spill.enabled ? spillModelMemoryPlan : modelMemoryPlan,
         stagingBytes,
         aneFfnBytes,
@@ -1248,7 +1259,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       ready();
       memoryPlan = requirePlan();
     }
-    reportStreamedStores(loaded, streamable, config.expertMemory, config.pleMemory, loadOptions.expertFloorShare);
+    reportStreamedStores(loaded, streamable, config.expertMemory, config.pleMemory, loadOptions.expertFloorShare,
+                         config.expertFloor.has_value());
 
     // The governor holds the complete Metal footprint to the hard budget. The
     // plan budgets pipelines and driver allocations inside the pipeline and
@@ -1257,6 +1269,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // split only moves bytes from KV to fixed runtime memory, so the governor
     // is the same with it or without.
     auto memoryGovernor = std::make_unique<MemoryGovernor>(*backend, memoryPlan.breakdown(), config.hostMemory);
+    memoryGovernor->yieldPoolsToHostReserve(config.expertFloor.has_value());
     if (config.memoryPressure)
       memoryGovernor->setPressure(config.memoryPressure());
     // What the start allocates, the KV runway, the arenas and the warmup, is
@@ -1579,7 +1592,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
-          memoryPlan_.breakdown().maximumBatchWidth};
+          memoryPlan_.breakdown().maximumBatchWidth, memoryGovernor_->allocationAdmission()};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {
@@ -1635,7 +1648,9 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
   ActualMemoryReport report;
   report.targetWeightsBytes = model_.targetActualAllocatedBytes();
   report.draftWeightsBytes = model_.draft.actualAllocatedBytes;
-  report.visionWeightsBytes = model_.vision.actualAllocatedBytes;
+  report.visionWeightsBytes = model_.vision.images
+                                  ? (model_.vision.images->released() ? 0 : model_.vision.plannedAllocatedBytes)
+                                  : model_.vision.actualAllocatedBytes;
   report.stateAllocatedBytes = modelMemory.stateActualAllocatedBytes;
   report.sharedPrefillBytes = modelMemory.sharedPrefillActualAllocatedBytes;
   report.sharedDecodeBytes = modelMemory.sharedDecodeActualAllocatedBytes;

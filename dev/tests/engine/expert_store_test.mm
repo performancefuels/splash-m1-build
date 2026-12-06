@@ -1914,17 +1914,158 @@ int streamedSourceChanges(const std::string &metallibPath, const MoeShape &shape
   return 0;
 }
 
+// Small layouts stream below one block's capacity. Separate runs cover an
+// incompatible singleton floor and equal-plane Q4_0/IQ4_NL layouts sharing
+// a slot budget while retaining each block's decoder. Both must match the
+// resident experts bitwise through decode and long multi-pass prefill.
+int streamedCoalescedSmallLayouts(MetalBackend &backend, const MoeShape &shape,
+                                  const std::filesystem::path &directory, bool equalPlanes = false) {
+  const auto model = [&](Fmt format) {
+    if (!equalPlanes) return makeModel(backend, shape, format, true);
+    std::array<Fmt, 6> formats;
+    formats.fill(format);
+    return makeModel(backend, shape, formats);
+  };
+  const Model host = model(equalPlanes ? Q40 : IQ3XXS);
+  const Model lone = model(equalPlanes ? IQ4NL : IQ1S);
+  ExpertFile fHost(host, directory / "coal-host.bin");
+  ExpertFile fLone(lone, directory / "coal-lone.bin");
+  StreamedBlocks blocks;
+  // Eight host-format blocks and one singleton: a multi-layer store.
+  for (int i = 0; i < 8; ++i) blocks.blocks.push_back(fHost.blocks.blocks[0]);
+  blocks.blocks.push_back(fLone.blocks.blocks[0]);
+  blocks.sources = std::make_shared<std::pair<std::shared_ptr<const void>, std::shared_ptr<const void>>>(
+      fHost.blocks.sources, fLone.blocks.sources);
+  // The singleton streams rather than pinning all its experts. Compatible
+  // layouts use no more minimum memory than nine blocks of the host format.
+  const uint64_t minimum = ExpertStore::minimumBytes(blocks, shape);
+  if (equalPlanes) {
+    StreamedBlocks same = blocks;
+    same.blocks.back() = same.blocks.front();
+    require(minimum == ExpertStore::minimumBytes(same, shape),
+            "equal-plane formats required an additional expert-store floor");
+  }
+  // At the old two-layout minimum, eight blocks sharing a layout should
+  // get more slots than a singleton, without increasing the byte budget.
+  const bool compareBudget = !equalPlanes && shape.experts == 256 && shape.expertsPerToken == 8;
+  const uint64_t budget = compareBudget ? ExpertStore::fixedBytes(blocks, shape) + arenaBytes(host, shape.experts) +
+                                              arenaBytes(lone, shape.experts)
+                                        : minimum;
+  ExpertStore store(backend, blocks, shape, {.memoryBytes = budget, .floorBytes = minimum, .readers = readers()});
+  growToCap(store);
+  const ExpertStoreStats initial = store.stats();
+  require(initial.resident == 0, "a 9-block store pinned a singleton block at startup");
+  const Model *models[9] = {&host, &host, &host, &host, &host, &host, &host, &host, &lone};
+  std::vector<BlockMoeWeights> streamed;
+  for (uint32_t b = 0; b < 9; ++b) {
+    streamed.push_back(models[b]->weights);
+    store.bind(b, streamed.back());
+    require(streamed.back().stream != nullptr, "a block in a 9-block store did not stream");
+  }
+  int failures = 0;
+  if (compareBudget)
+    require(store.liveSlots(0) > shape.experts && store.liveSlots(8) < shape.experts,
+            "a singleton layout kept a full block of slots at the expense of eight shared blocks");
+  const StepPlan plans[] = {decodeStep(backend, shape, 1), decodeStep(backend, shape, 2),
+                            prefillStep(backend, shape, kMaximumRows)};
+  for (const StepPlan &plan : plans) {
+    for (uint32_t b : {0u, 8u}) {
+      Buffers buf;
+      freshRows(backend, buf, shape);
+      const std::vector<uint16_t> want = runWeights(backend, models[b]->weights, buf, plan);
+      const std::vector<uint16_t> got = runWeights(backend, streamed[b], buf, plan);
+      if (got != want) {
+        printf("  9-block store block %u (%s, %u slots) rows=%u: output differs from resident FAIL\n", b,
+               formatNames(*models[b]).c_str(), streamed[b].slots, plan.plan.rows());
+        ++failures;
+      }
+    }
+  }
+  printf("streamed experts: 9 blocks (%s + %s, %u/%u singleton slots), decode + 263-row "
+         "multi-pass prefill bitwise %s\n",
+         formatNames(host).c_str(), formatNames(lone).c_str(), streamed[8].slots, shape.experts,
+         failures ? "FAIL" : "ok");
+  return failures;
+}
+
+// A >8-block store whose cap holds at least two blocks' experts (`capSlots >=
+// shape.experts`) and whose floor holds fewer (`floorSlots < shape.experts` on
+// the 256- and 512-expert shapes): once shrunk to its floor, decode and a
+// 263-row prefill chunk run over the live slots rather than the cap's and
+// match the resident experts bitwise before and after regrowing to the cap.
+int streamedNineBlockShrinkBelowExperts(MetalBackend &backend, const MoeShape &shape,
+                                        const std::filesystem::path &directory) {
+  const Model m = makeModel(backend, shape, Q40, true);
+  ExpertFile file(m, directory / "nine-shrink.bin");
+  StreamedBlocks blocks;
+  for (int i = 0; i < 9; ++i) blocks.blocks.push_back(file.blocks.blocks[0]);
+  blocks.sources = file.blocks.sources;
+  const uint64_t minimum = ExpertStore::minimumBytes(blocks, shape);
+  const uint64_t fixed = ExpertStore::fixedBytes(blocks, shape);
+  const uint64_t capBytes = std::max(minimum, fixed + 4 * (minimum - fixed));
+  ExpertStore store(backend, blocks, shape,
+                    {.memoryBytes = capBytes,
+                     .floorBytes = minimum,
+                     .readers = readers(),
+                     .elasticChunkBytes = 1,
+                     .aheadReaders = 8});
+  growToCap(store);
+  std::vector<BlockMoeWeights> bound;
+  for (uint32_t b = 0; b < 9; ++b) {
+    bound.push_back(m.weights);
+    store.bind(b, bound.back());
+  }
+  BlockMoeWeights &streamed = bound[0];
+  require(streamed.slots >= shape.experts && streamed.stream && streamed.stream->liveSlots(0) == streamed.slots,
+          "the 9-block shrink fixture's cap is below a block's experts");
+  const uint64_t shrunkBytes = store.releaseToFloor();
+  require(shrunkBytes > 0, "the 9-block shrink fixture had no elastic chunk above its floor");
+  const uint32_t floorLiveSlots = static_cast<uint32_t>(store.stats().slots);
+  int failures = 0;
+  const StepPlan decode = decodeStep(backend, shape, 1);
+  const StepPlan prefill = prefillStep(backend, shape, kMaximumRows);
+  for (const bool regrown : {false, true}) {
+    if (regrown) growToCap(store);
+    for (const StepPlan &plan : {decode, prefill}) {
+      Buffers buf;
+      freshRows(backend, buf, shape);
+      const std::vector<uint16_t> want = runWeights(backend, m.weights, buf, plan);
+      std::vector<uint16_t> got;
+      try {
+        got = runWeights(backend, streamed, buf, plan);
+      } catch (const std::exception &err) {
+        printf("  9-block shrink (regrown=%d, rows=%u): threw %s FAIL\n", int(regrown), plan.plan.rows(),
+               err.what());
+        ++failures;
+        continue;
+      }
+      if (got != want) {
+        printf("  9-block shrink (regrown=%d, rows=%u): output differs from resident FAIL\n", int(regrown),
+               plan.plan.rows());
+        ++failures;
+      }
+    }
+  }
+  printf("streamed experts: 9-block shrink (%u live floor slots vs %u cap slots) bitwise %s\n", floorLiveSlots,
+         streamed.slots, failures ? "FAIL" : "ok");
+  return failures;
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
-    if (argc != 2) {
-      std::cerr << "usage: expert_store_test <metallib>\n";
+    const bool slotBudget = argc == 3 && std::string_view(argv[2]) == "--slot-budget";
+    if (argc != 2 && !slotBudget) {
+      std::cerr << "usage: expert_store_test <metallib> [--slot-budget]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
+      if (slotBudget)
+        return streamedCoalescedSmallLayouts(backend, kShapes[1], directory.path()) ||
+               streamedNineBlockShrinkBelowExperts(backend, kShapes[1], directory.path());
       int failures = 0;
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,
@@ -1945,7 +2086,10 @@ int main(int argc, const char *argv[]) {
                     streamedStartsAtItsFloor(backend, shape, directory.path()) +
                     streamedSkippedLoadAfterShrink(argv[1], shape, directory.path()) +
                     streamedChunkLimit(backend, shape, directory.path()) +
-                    streamedSourceChanges(argv[1], shape, directory.path());
+                    streamedSourceChanges(argv[1], shape, directory.path()) +
+                    streamedCoalescedSmallLayouts(backend, shape, directory.path()) +
+                    streamedCoalescedSmallLayouts(backend, shape, directory.path(), true) +
+                    streamedNineBlockShrinkBelowExperts(backend, shape, directory.path());
       }
       printf("%u experts, top %u, hidden %u, %u wide:\n", kFlashNextExperts.experts, kFlashNextExperts.expertsPerToken,
              kFlashNextExperts.hiddenSize, kFlashNextExperts.expertIntermediateSize);

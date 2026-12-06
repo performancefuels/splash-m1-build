@@ -23,11 +23,10 @@
 // resident costs GPU time, so they are few. A size of several blocks
 // streams: its slots are recycled across its blocks by adaptive replacement
 // (SlotRecycler), which keeps the experts decode steps route again and
-// again, and recycles a long prefill chunk's loads first. A size of one
-// block (a layer whose experts take formats no other layer's do, as a
-// dynamic quantization leaves some) holds every one of its experts, in its
-// floor chunk alone: they are read when the store is built or restored, and
-// nothing loads them again.
+// again, and recycles a long prefill chunk's loads first. With at most
+// eight blocks, a singleton layout is resident. In a deeper store even a
+// singleton streams: each layout need only fit one verify lane's distinct
+// experts, and steps that route more can run in passes.
 //
 // A streamed block's load runs after its steps' grouping (ops::
 // MoeExpertStream), in rounds: each a host step of the command, which claims
@@ -126,8 +125,8 @@ struct StreamedBlocks final {
 
 struct ExpertStoreOptions final {
   // Every byte the store allocates at its cap: its staging and tables
-  // (ExpertStore::fixedBytes), and in the rest the chunks' slots, which hold
-  // at least a block's experts of each size and all of a size of one block.
+  // (ExpertStore::fixedBytes), and the chunks' slots (at least minimumBytes
+  // in total).
   uint64_t memoryBytes = 0;
   // The floor in the same bytes, what the store keeps however short memory
   // is, from minimumBytes to memoryBytes (all of it for --expert-memory
@@ -152,16 +151,16 @@ struct ExpertStoreOptions final {
   // size needs larger ones to fit the expert kernels' table
   // (streamedExpertChunkLayout).
   uint64_t elasticChunkBytes = kExpertElasticChunkBytes;
+  // The background SSD readers a read-ahead starts on at once.
+  unsigned aheadReaders = kDefaultExpertAheadReaders;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {
 public:
-  // Allocates the chunks, the staging and the slot tables, and reads the
-  // experts of the sizes of one block. Throws std::invalid_argument when a
-  // block's experts differ from `shape`, when options.memoryBytes, less
-  // the staging and tables (fixedBytes), holds fewer slots than a block's
-  // experts of each streamed size and every expert of a size of one block,
-  // when a streamed size's slots would take more than MOE_EXPERT_MAX_CHUNKS
+  // Allocates chunks, staging and slot tables, and fills resident layouts.
+  // Throws std::invalid_argument when a block's experts differ from `shape`,
+  // when options.memoryBytes is below minimumBytes, or when a streamed
+  // size's slots would take more than MOE_EXPERT_MAX_CHUNKS
   // chunks of the largest buffer (options.bufferBytes or the device's
   // maxBufferLength), when a size of one block's experts take more than it,
   // or when options.floorBytes is neither zero nor from the smallest store
@@ -184,6 +183,7 @@ public:
   void bind(uint32_t block, ops::BlockMoeWeights &weights);
   void addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
                const std::function<void()> &beside = {}) const override;
+  [[nodiscard]] uint32_t liveSlots(uint32_t block) const override;
   [[nodiscard]] ExpertStoreStats stats() const;
   // The bytes its loads read from the sources, of both phases, as the last
   // round published them (ExpertStoreStats::Use::readBytes): a command's
@@ -227,8 +227,8 @@ public:
   [[nodiscard]] static uint64_t fixedBytes(const StreamedBlocks &blocks, ops::MoeShape shape);
   // The smallest store of these blocks (ExpertStoreOptions::memoryBytes and
   // floorBytes), which the constructor refuses a byte less than: its fixed
-  // bytes, a block's experts of each streamed size and every expert of a
-  // size of one block.
+  // bytes and each layout's slot minimum. In stores of more than eight
+  // blocks this is at most one full verify lane's routed experts per layout.
   [[nodiscard]] static uint64_t minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape);
 
 private:

@@ -259,6 +259,7 @@ VisionTowerWeights loadVisionTowerWeights(metal::MetalBackend &backend, WeightIm
   result.files.push_back(file.record());
   result.actualAllocatedBytes =
       metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
+  result.plannedAllocatedBytes = result.actualAllocatedBytes;
   return result;
 }
 

@@ -45,6 +45,7 @@
 #include <list>
 #include <numeric>
 #include <optional>
+#include <semaphore>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -122,10 +123,16 @@ public:
 
   // A command submitted once `encodes`, the command of the image encodes
   // ahead of it, has completed (Runtime::prefillAsync).
-  DeferredMetalTicket(CommandTicket encodes, Submission submit, Completion completion, WorkCount count)
+  DeferredMetalTicket(CommandTicket encodes, Submission submit, Completion completion, WorkCount count,
+                      std::function<void()> cleanup = {})
       : count_(std::move(count)), completion_(std::move(completion)), submit_(std::move(submit)),
-        ticket_(std::move(encodes)) {}
+        cleanup_(std::move(cleanup)), ticket_(std::move(encodes)) {}
 
+  ~DeferredMetalTicket() override {
+    ticket_ = CommandTicket{};
+    if (cleanup_)
+      cleanup_();
+  }
   void advance() override {
     if (submit_ && ticket_.ready())
       submitAfterEncodes();
@@ -185,6 +192,7 @@ private:
   Completion completion_;
   // The command's submission, while the ticket is its encodes'.
   Submission submit_;
+  std::function<void()> cleanup_;
   CommandTicket ticket_;
   CommandTiming encodes_;
   double wallMilliseconds_ = 0.0;
@@ -619,6 +627,9 @@ struct Runtime::Impl {
   // its first pass, so a reservation for another prompt between its passes
   // leaves it the command's too.
   std::vector<uint64_t> stagingRequests;
+  std::vector<uint64_t> prefillRequests;
+  metal::AllocationAdmission admission;
+  bool warmupHold = false;
   // What one prefill command may hold (Runtime::commandLimits), which the
   // split sets (Runtime::setAneFfn).
   CommandLimits limits;
@@ -649,6 +660,30 @@ struct Runtime::Impl {
     Impl &runtime_;
   };
 
+  class PrefillScratchPool final : public ElasticPool {
+  public:
+    explicit PrefillScratchPool(Impl &runtime) noexcept : runtime_(runtime) {}
+    [[nodiscard]] PoolState state() const override {
+      const uint64_t current = runtime_.prefillScratchCurrentBytes();
+      const uint64_t cap = runtime_.prefillArena->scratchBytes() + runtime_.targetModel->prefillScratchBytes();
+      const bool held = runtime_.prefillHeld();
+      return {.name = "prefill_scratch",
+              .floorBytes = held ? current : 0,
+              .currentBytes = current,
+              .capBytes = cap,
+              .releaseUnitBytes = held ? 0 : current,
+              .rebuildOnly = true};
+    }
+    uint64_t release(uint64_t bytes) override {
+      if (!bytes || runtime_.prefillHeld()) return 0;
+      return runtime_.releasePrefillScratch();
+    }
+    metal::AllocationResult grow(const metal::AllocationAdmission &) override { return {}; }
+
+  private:
+    Impl &runtime_;
+  };
+
   // The vision arena as an elastic pool: the encoder goes whole once no
   // image waits for its encode and nothing else holds it, and the next start
   // that needs one builds it.
@@ -669,6 +704,7 @@ struct Runtime::Impl {
       if (!bytes || !releasable()) return 0;
       const uint64_t arena = runtime_.vision->arenaBytes();
       runtime_.vision.reset();
+      runtime_.releaseLeftVision();
       return arena;
     }
     metal::AllocationResult grow(const metal::AllocationAdmission &) override { return {}; }
@@ -725,6 +761,7 @@ struct Runtime::Impl {
   StagingPool stagingPool{*this};
   VisionArenaPool visionPool{*this};
   EmbeddingsPool embeddingsPool{*this};
+  PrefillScratchPool prefillPool{*this};
   std::vector<ElasticPool *> pools;
   // The step every decode cycle takes in place of the cycles' choice, each
   // of its rows verified, which such cycles do not teach: the start's decode
@@ -786,6 +823,7 @@ struct Runtime::Impl {
         draftModel(value.model.draft, value.backend, operators, targetModel->vocabularyProjection(),
                    geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
+        admission(std::move(value.admission)),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
@@ -880,6 +918,7 @@ struct Runtime::Impl {
       pools.push_back(&visionPool);
       pools.push_back(&embeddingsPool);
     }
+    pools.push_back(&prefillPool);
     preparePolicyPipelines();
   }
 
@@ -1077,6 +1116,7 @@ struct Runtime::Impl {
         retain(image.rows);
     }
     entry.images.clear();
+    releaseLeftVision();
   }
 
   // Whether the request has begun and holds its lane.
@@ -1128,6 +1168,73 @@ struct Runtime::Impl {
       static_cast<void>(releaseStaging());
   }
 
+  [[nodiscard]] uint64_t prefillScratchCurrentBytes() const noexcept {
+    return (prefillArena->released() ? 0 : prefillArena->scratchBytes()) +
+           (targetModel->prefillScratchReleased() ? 0 : targetModel->prefillScratchBytes());
+  }
+
+  [[nodiscard]] uint64_t prefillScratchMissingBytes() const noexcept {
+    return (prefillArena->released() ? prefillArena->scratchBytes() : 0) +
+           (targetModel->prefillScratchReleased() ? targetModel->prefillScratchBytes() : 0);
+  }
+
+  [[nodiscard]] bool prefillHeld() const noexcept {
+    if (warmupHold || backend.commandInFlight()) return true;
+    return std::ranges::any_of(prefillRequests, [this](uint64_t id) {
+      const auto holder = requests.find(id);
+      return holder != requests.end() && holder->second.resident &&
+             (!holder->second.promptComplete || holder->second.draftRebuild.has_value());
+    });
+  }
+
+  [[nodiscard]] ModelMemoryAdmission reservePrefill(uint64_t requestId) {
+    std::erase_if(prefillRequests, [this](uint64_t id) { return !residentRequest(id); });
+    if (std::ranges::find(prefillRequests, requestId) == prefillRequests.end())
+      prefillRequests.push_back(requestId);
+    const uint64_t missing = prefillScratchMissingBytes();
+    if (!missing)
+      return {.ok = true};
+    const metal::AllocationResult admitted = admission(missing, [this] {
+      const bool arenaWasReleased = prefillArena->released();
+      if (arenaWasReleased)
+        prefillArena->restore();
+      try {
+        if (targetModel->prefillScratchReleased())
+          targetModel->restorePrefillScratch();
+      } catch (...) {
+        if (arenaWasReleased)
+          prefillArena->release();
+        throw;
+      }
+    });
+    if (!admitted)
+      return {.ok = false, .allocationFailure = admitted.failure};
+    return {.ok = true};
+  }
+
+  uint64_t releasePrefillScratch() {
+    const uint64_t current = prefillScratchCurrentBytes();
+    prefillRequests.clear();
+    if (!current) return 0;
+    targetModel->releasePrefillScratch();
+    prefillArena->release();
+    return current;
+  }
+
+  void releaseLeftPrefill(bool completedToo = false) {
+    if (backend.commandInFlight() || prefillHeld())
+      return;
+    if (completedToo || std::ranges::none_of(prefillRequests, [this](uint64_t id) { return residentRequest(id); }))
+      static_cast<void>(releasePrefillScratch());
+  }
+
+  // A cancelled/suspended prompt may never reach its late image. Release
+  // its admitted tower at the next safe point once no image needs an encode.
+  void releaseLeftVision() {
+    if (model.vision.images && !model.vision.images->released() && visionIdle() && !backend.commandInFlight())
+      model.vision.images->release();
+  }
+
   // Puts back the encoder a start replaced, or drops the one it built,
   // unless the start completes: an admission granted it, but a later step of
   // the start threw.
@@ -1135,11 +1242,32 @@ struct Runtime::Impl {
     Impl &runtime;
     std::shared_ptr<ops::ImageEncoder> previous;
     bool committed = false;
+    bool releasedWeights = runtime.model.vision.images && runtime.model.vision.images->released();
     ~VisionRollback() {
-      if (!committed)
+      if (!committed) {
         runtime.vision = std::move(previous);
+        if (releasedWeights) runtime.model.vision.images->release();
+      }
     }
   };
+
+  // The CPU-only projector writer completes inside the image activation's
+  // governed allocation transaction. WeightImages restores one image at a
+  // time asynchronously; the next restore must not race that writer.
+  void restoreVisionWeights() {
+    WeightImages &images = *model.vision.images;
+    std::binary_semaphore written{0};
+    images.setCompletionNotifier([&written] { written.release(); });
+    try {
+      while (images.released())
+        if (!images.restore(metal::admittedWithin)) written.acquire();
+    } catch (...) {
+      images.release();
+      images.setCompletionNotifier({});
+      throw;
+    }
+    images.setCompletionNotifier({});
+  }
 
   // What a refused start matched (StateAdmission::held): the rows it would
   // share and, when an image still needs its encode and the live encoder
@@ -1204,9 +1332,13 @@ struct Runtime::Impl {
         encodePatches && !(vision && vision->maximumPatches() >= encodePatches)
             ? ops::ImageEncoder::scratchBytes(model.vision.tensors.layout, encodePatches)
             : 0;
+    const uint64_t weightsBytes = encodePatches && model.vision.images && model.vision.images->released()
+                                      ? model.vision.plannedAllocatedBytes
+                                      : 0;
     std::shared_ptr<ops::ImageEncoder> encoder;
     const uint8_t *pixels = request.imagePixels.data();
     const auto allocate = [&] {
+      if (weightsBytes) restoreVisionWeights();
       if (encoderBytes) {
         encoder = ops::ImageEncoder::make(backend, model.vision.tensors, encodePatches);
       }
@@ -1224,8 +1356,9 @@ struct Runtime::Impl {
         pixels += pixelBytes(span);
       }
     };
+    VisionRollback rollback{*this, vision};
     StateAdmission admission = laneAdmission(
-        stateLane, states.tryActivateLane(stateLane, request.id, encoderBytes + bytes, allocate));
+        stateLane, states.tryActivateLane(stateLane, request.id, encoderBytes + bytes + weightsBytes, allocate));
     if (!admission.granted()) {
       admission.held = std::make_shared<const Matched>(
           Matched{std::move(shared), encodePatches && !encoderBytes ? vision : nullptr});
@@ -1235,6 +1368,7 @@ struct Runtime::Impl {
       vision = std::move(encoder);
     counters.imageEmbeddingReuses += shared.size();
     images = std::move(staged);
+    rollback.committed = true;
     return admission;
   }
 
@@ -3723,6 +3857,7 @@ void Runtime::suspend(uint64_t requestId) {
   entry.promptComplete = false;
   entry.resident = false;
   impl_->releaseLeftStaging();
+  impl_->releaseLeftPrefill();
 }
 
 StateAdmission Runtime::resume(const ModelRequest &request) {
@@ -3863,10 +3998,12 @@ Runtime::submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
                 std::function<void()> completion) {
   // The staging of a request that left while another command ran.
   impl_->releaseLeftStaging();
+  impl_->releaseLeftVision();
   switch (plan.kind) {
   case WorkKind::Prefill:
     return prefillAsync(plan, items, std::move(completion));
   case WorkKind::Decode:
+    impl_->releaseLeftPrefill(true);
     return decodeAsync(plan, items, std::move(completion));
   }
   throw std::logic_error("unknown model work kind");
@@ -3884,6 +4021,14 @@ Runtime::prefillAsync(const BatchPlan &plan,
   const QwenPrefillLayers layers = impl_->passLayers(plan);
   const bool begins = !layers.first, ends = layers.end == impl_->geometry.target.layers;
 
+  for (uint32_t lane = 0; lane < items.size(); ++lane) {
+    const ModelMemoryAdmission scratch = impl_->reservePrefill(items[lane].requestId);
+    if (!scratch.granted())
+      throw metal::MetalAllocationError(
+          std::string("unable to restore prefill scratch: ") +
+              metal::allocationFailureName(scratch.allocationFailure),
+          scratch.allocationFailure);
+  }
   std::array<Impl::Request *, kLaneCount> entries{};
   // Each request's draws before the chunk, which a rerun of it restores.
   std::array<uint64_t, kLaneCount> draws{};
@@ -4115,6 +4260,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
         if (image.rows && image.rows->encoding)
           image.rows->encoding = false;
     }
+    impl->releaseLeftVision();
     impl->counters.lastPrefillWallSeconds = timing.wallSeconds;
     impl->counters.totalPrefillWallSeconds += timing.wallSeconds;
     impl->counters.lastPrefillGpuSeconds = timing.gpuSeconds;
@@ -4146,7 +4292,8 @@ Runtime::prefillAsync(const BatchPlan &plan,
     // the command is submitted, whatever work runs ahead of it
     // (MetalBackend.hpp, EventStep).
     ticket = std::make_unique<DeferredMetalTicket>(impl_->backend.submitCommandAsync(encodes.command(), completion),
-                                                   submit, std::move(finish), std::move(count));
+                                                   submit, std::move(finish), std::move(count),
+                                                   [impl] { impl->releaseLeftVision(); });
   }
   // While the GPU runs it, each lane's lookup index takes its chunk's tokens.
   for (uint32_t lane = 0; lane < items.size(); ++lane)
@@ -4448,6 +4595,15 @@ ModelMemoryAdmission Runtime::reserveSpilledReads(uint64_t requestId, SpilledRea
   return impl_->blockCache->reserveLane(lane);
 }
 
+uint64_t Runtime::prefillScratchShortfall() const {
+  return impl_->prefillScratchMissingBytes();
+}
+
+ModelMemoryAdmission Runtime::reservePrefillScratch(uint64_t requestId) {
+  static_cast<void>(residentLane(requestId));
+  return impl_->reservePrefill(requestId);
+}
+
 uint64_t Runtime::releaseIdleBuffer(bool keepLane) noexcept {
   return impl_->states.releaseOneIdle(keepLane);
 }
@@ -4505,6 +4661,11 @@ void Runtime::end(uint64_t requestId) {
     impl_->releaseLane(found->second);
   impl_->requests.erase(found);
   impl_->releaseLeftStaging();
+  impl_->releaseLeftPrefill();
+}
+
+void Runtime::setWarmupHold(bool held) noexcept {
+  impl_->warmupHold = held;
 }
 
 namespace {
@@ -5044,7 +5205,7 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
 
 ModelMemoryActual Runtime::actualRuntimeMemory() const {
   const QwenTargetScratchBytes target = impl_->targetModel->allocatedScratchBytes();
-  return {impl_->states.actualAllocatedBytes(), impl_->prefillArena->bytes() + target.prefill,
+  return {impl_->states.actualAllocatedBytes(), impl_->prefillArena->allocatedBytes() + target.prefill,
           impl_->decodeArena->bytes() + target.decode, impl_->states.stagingBytes()};
 }
 

@@ -198,6 +198,12 @@ public:
   // slots of routed segments of gate's, up's and down's formats and sizes.
   [[nodiscard]] bool checkedFor(uint32_t slots, const QuantizedSegment &gate, const QuantizedSegment &up,
                                 const QuantizedSegment &down) const noexcept;
+  [[nodiscard]] ExpertChunks forBlock(const QuantizedSegment &gate, const QuantizedSegment &up,
+                                      const QuantizedSegment &down) const noexcept {
+    ExpertChunks copy = *this;
+    copy.routed_ = {routedOf(gate), routedOf(up), routedOf(down)};
+    return copy;
+  }
 
 private:
   // A routed segment's format and size, which a check of the views reads.
@@ -294,6 +300,7 @@ public:
   virtual ~MoeExpertStream() = default;
   virtual void addLoad(metal::CommandGraph &graph, std::span<const MoeLoadPart> parts, uint32_t block,
                        const std::function<void()> &beside = {}) const = 0;
+  [[nodiscard]] virtual uint32_t liveSlots(uint32_t block) const = 0;
 };
 
 // The tiles of a step's routes, sorted by expert into tiles of at most
@@ -529,8 +536,11 @@ struct MoE final {
   // QwenTarget::addPrefillLayers) run their routings, one load of the union
   // beside the first step's resident work, then each step's work through its
   // combine before the next step's: they share the scratch their gathers and
-  // passes write, all but their routing. With `convolution` (a verify step's)
-  // the combine runs it on its rows (MoeCombineConvolution).
+  // passes write, all but their routing. A step of a streamed block that does
+  // not run around a load (aroundLoad) groups its routes as a resident
+  // block's and loads its experts in addRouted, a range of the block's slots
+  // a pass, with no addResident. With `convolution` (a verify step's) the
+  // combine runs it on its rows (MoeCombineConvolution).
   static void addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
                          const BlockMoeWeights &weights, const MoePlan &plan);
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
@@ -538,6 +548,11 @@ struct MoE final {
   static void addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                         const BlockMoeWeights &weights, const MoePlan &plan,
                         const MoeCombineConvolution *convolution = nullptr);
+  // A streamed step runs around a single load when the slots can hold every
+  // expert, or one decode step's worst-case routes. Otherwise addRouted
+  // loads bounded groups of experts before combining the complete result.
+  [[nodiscard]] static bool aroundLoad(const MoeBuffers &buffers, const BlockMoeWeights &weights,
+                                       const MoePlan &plan) noexcept;
   // A combine (`combine`, its rows the step's) running a verify step's
   // convolution of its rows (`convolution`, ShortConvolution::verifyParams'),
   // in one dispatch (moe_combine_convolution): the bits the combine into

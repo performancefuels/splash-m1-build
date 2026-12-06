@@ -55,7 +55,7 @@ public:
   // needs, looked up without compiling anything.
   [[nodiscard]] static bool hasFunction(const MetalBackend &backend, std::string_view name);
   // The Metal command buffers the last command submitted takes: one, and one
-  // more per buffer its event steps add, which the queue holds 512 of.
+  // more per buffer its event steps add.
   [[nodiscard]] static uint64_t lastCommandBuffers(const MetalBackend &backend);
   // While profiling, submitCommandAsync() commits every dispatch as its own
   // command and waits for it, recording its GPU time, then invokes

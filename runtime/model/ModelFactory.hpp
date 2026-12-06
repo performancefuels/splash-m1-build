@@ -53,8 +53,10 @@ struct ModelLoadOptions final {
   uint64_t expertMemoryBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;
+  unsigned expertAheadReaders = kDefaultExpertAheadReaders;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  bool releaseVisionWeights = false;
 };
 
 struct LoadedModel final {
@@ -148,6 +150,7 @@ struct RuntimeContext final {
   // The lanes its arenas hold, the most requests it runs at once, as its
   // start chose them (QwenTargetGeometry::lanes).
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  metal::AllocationAdmission admission = metal::admittedWithin;
 };
 
 // What the step costs a start's decode warmups measure follow
