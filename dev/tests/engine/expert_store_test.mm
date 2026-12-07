@@ -30,7 +30,10 @@
 // load whose host steps do not run after a shrink repacks nothing; a size of
 // one block is its floor chunk alone, refused when the largest buffer does not
 // hold it; and a size that would take more chunks than the expert kernels'
-// address table holds is refused.
+// address table holds is refused; experts a sidecar names (SPLASH_EXPERT_BANKS) live in banks of formats of their
+// own, tagged in the slot table, read from no cold slot and decoded as the reference decodes them, beside a cold
+// expert and the shared one in the same step, through a release and a restore, while a sidecar that does not
+// fit the model is refused.
 #include "MoeStep.hpp"
 #include "MoeFixture.hpp"
 #include "TestAdmission.hpp"
@@ -41,6 +44,7 @@
 #include "TestStderr.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
+#include "model/ExpertBankFile.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/GgufPreparation.hpp"
@@ -2155,6 +2159,89 @@ int pinnedBanks(MetalBackend &backend, const std::filesystem::path &directory) {
   return 0;
 }
 
+// A sidecar that does not fit the model is refused, whatever else it holds (model/ExpertBankFile.hpp): the
+// message names what is wrong.
+int refusedBankFiles(const std::filesystem::path &directory) {
+  namespace gg = splash::test::gguf;
+  using splash::model::ExpertBankFile;
+  constexpr MoeShape shape{256, 512, 3, 256};
+  const auto native = [](uint64_t rows, uint64_t columns) { return gg::Bytes(rows * columns / 256 * 144); };
+  const std::array<const char *, 3> names{"gate", "up", "down"};
+  const auto prefix = [](uint32_t block, uint32_t ordinal) {
+    return "blk." + std::to_string(block) + ".bank." + std::to_string(ordinal) + ".";
+  };
+  const auto ids = [&](uint32_t block, uint32_t ordinal, std::vector<int32_t> experts) {
+    return gg::int32ArrayKey(prefix(block, ordinal) + "ids", experts);
+  };
+  const auto tensors = [&](uint32_t block, uint32_t ordinal, uint64_t count) {
+    std::vector<gg::Tensor> result;
+    for (const char *name : names)
+      result.push_back({prefix(block, ordinal) + name, {256, 256, count}, 12, native(256 * count, 256)});
+    return result;
+  };
+  const auto sidecar = [&](std::vector<gg::Key> keys, std::vector<gg::Tensor> held, const char *architecture) {
+    keys.insert(keys.begin(), gg::stringKey("general.architecture", architecture));
+    const auto path = directory / "refused.gguf";
+    splash::test::writeFile(path, gg::file(keys, held));
+    return path;
+  };
+  const std::string architecture = "splash-expert-banks";
+  int failures = 0;
+  const auto refuse = [&](const char *label, const std::filesystem::path &path, uint32_t blocks,
+                          std::string_view message) {
+    try {
+      static_cast<void>(ExpertBankFile::open(path, shape, blocks));
+      std::cout << "  " << label << ": opened FAIL\n";
+    } catch (const std::exception &error) {
+      if (std::string_view(error.what()).find(message) != std::string_view::npos) return;
+      std::cout << "  " << label << ": threw \"" << error.what() << "\", not \"" << message << "\" FAIL\n";
+    }
+    ++failures;
+  };
+  require(ExpertBankFile::open(sidecar({ids(0, 0, {5})}, tensors(0, 0, 1), architecture.c_str()), shape, 2)
+                  ->plans()
+                  .size() == 1,
+          "the valid sidecar holds one bank");
+  refuse("a key no bank names",
+         sidecar({ids(0, 0, {5}), gg::uint32Key("blk.0.bank.0.extra", 1)}, tensors(0, 0, 1), architecture.c_str()), 2,
+         "no bank names");
+  refuse("another architecture", sidecar({ids(0, 0, {5})}, tensors(0, 0, 1), "llama"), 2, "not an expert bank file");
+  refuse("an expert twice", sidecar({ids(0, 0, {5, 5})}, tensors(0, 0, 2), architecture.c_str()), 2, "twice");
+  {
+    auto held = tensors(0, 0, 1);
+    for (const gg::Tensor &second : tensors(0, 1, 1)) held.push_back(second);
+    refuse("an expert in two banks", sidecar({ids(0, 0, {5}), ids(0, 1, {5})}, held, architecture.c_str()), 2,
+           "twice");
+  }
+  refuse("an expert the block lacks", sidecar({ids(0, 0, {512})}, tensors(0, 0, 1), architecture.c_str()), 2,
+         "does not have");
+  refuse("a block the store lacks", sidecar({ids(1, 0, {5})}, tensors(1, 0, 1), architecture.c_str()), 1,
+         "does not have");
+  refuse("a second bank alone", sidecar({ids(0, 1, {5})}, tensors(0, 1, 1), architecture.c_str()), 2, "0, then 1");
+  {
+    auto held = tensors(0, 0, 1);
+    held.erase(held.begin() + 1);
+    refuse("a missing projection", sidecar({ids(0, 0, {5})}, held, architecture.c_str()), 2, "");
+  }
+  {
+    auto held = tensors(0, 0, 1);
+    held[0] = {prefix(0, 0) + "gate", {256, 128, 1}, 12, native(128, 256)};
+    refuse("rows of another shape", sidecar({ids(0, 0, {5})}, held, architecture.c_str()), 2, "is not [");
+  }
+  {
+    auto held = tensors(0, 0, 1);
+    held.push_back({prefix(0, 0) + "gate.scale", {1}, 0, gg::Bytes(4)});
+    refuse("a tensor no bank reads", sidecar({ids(0, 0, {5})}, held, architecture.c_str()), 2, "no bank reads");
+  }
+  {
+    auto held = tensors(0, 0, 1);
+    held[2] = {prefix(0, 0) + "down", {256, 256, 1}, 0, gg::Bytes(256 * 256 * 4)};
+    refuse("float rows", sidecar({ids(0, 0, {5})}, held, architecture.c_str()), 2, "no bank holds");
+  }
+  if (!failures) std::cout << "refused expert bank files: PASS\n";
+  return failures;
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool slotBudget = argc == 3 && std::string_view(argv[2]) == "--slot-budget";
@@ -2166,7 +2253,7 @@ int main(int argc, const char *argv[]) {
     try {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
-      if (pinned) return pinnedBanks(backend, directory.path());
+      if (pinned) return refusedBankFiles(directory.path()) || pinnedBanks(backend, directory.path());
       if (slotBudget)
         return streamedCoalescedSmallLayouts(backend, kShapes[1], directory.path()) ||
                streamedNineBlockShrinkBelowExperts(backend, kShapes[1], directory.path());
