@@ -11,6 +11,7 @@
 #include <sys/sysctl.h>
 
 #include <array>
+#include <cstdlib>
 #include <functional>
 #include <stdexcept>
 #include <string_view>
@@ -152,6 +153,12 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   result.descriptor = descriptor;
   if (!result.descriptor.valid())
     throw std::invalid_argument("model descriptor is invalid");
+  // Banks hold experts beside the ones a store streams (ExpertBankFile): a load of resident experts has none, and
+  // never runs on the cold rows alone. The geometry pass (plannedTargetGeometry) loads released and is not this.
+  if (!options.expertMemoryBytes)
+    if (const char *banks = std::getenv(kExpertBanksEnvironment); banks && *banks)
+      throw std::invalid_argument(std::string(kExpertBanksEnvironment) +
+                                  " names expert banks, which need the experts to stream (--expert-memory)");
   result.images = std::make_shared<WeightImages>(backend, result.descriptor.sourceIdentity);
   WeightImages &images = *result.images;
   // Every source's metadata is checked before the first image is written:

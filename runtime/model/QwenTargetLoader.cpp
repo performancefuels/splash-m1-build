@@ -1,7 +1,6 @@
 #include "model/QwenTargetLoader.hpp"
 #include "Checked.hpp"
 
-#include <cstdlib>
 #include <utility>
 
 namespace splash::model {
@@ -64,10 +63,6 @@ MoeExperts openMoeExperts(metal::MetalBackend &backend, const QwenTargetFiles &f
         const auto &loader = source.get();
         MoeExperts result{.experts = target.experts};
         if (!loader.streamsExperts()) {
-          // Banks hold experts beside the ones a store streams (ExpertBankFile), so resident experts have none.
-          if (const char *banks = std::getenv(kExpertBanksEnvironment); banks && *banks)
-            throw WeightStoreError(std::string(kExpertBanksEnvironment) +
-                                   " names expert banks, which need the experts to stream (--expert-memory)");
           result.resident = residentExpertSlots(backend, target.experts);
           return result;
         }
