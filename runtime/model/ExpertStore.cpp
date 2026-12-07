@@ -4,6 +4,7 @@
 #include "StderrLine.hpp"
 
 #include "metal/abi/MoE.h"
+#include "model/ExpertBankFile.hpp"
 #include "model/ExpertChunkLayout.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/GgufPreparation.hpp"
@@ -34,6 +35,9 @@ namespace splash::model {
 namespace {
 
 constexpr uint32_t kNoSlot = UINT32_MAX;
+// The slot a block's Block::slot names for an expert a bank holds: no cold slot, though not none either, so that no
+// load, read-ahead or recycler treats it as an expert to bring.
+constexpr uint32_t kPinnedSlot = UINT32_MAX - 1;
 // The most bytes one read of a read-ahead reads (Impl::Piece), and the
 // readers that read ahead: what the round that stops a read-ahead waits for
 // is the pieces its readers took. Four readers of such pieces reach nearly
@@ -148,6 +152,10 @@ struct Geometry final {
   std::vector<uint32_t> blocks;
   std::array<uint64_t, 3> placeBytes{};
   uint32_t sourcePlanes = 1;
+  // The banks the environment names (ExpertBankFile), if any, and their bytes, which the store holds beside its
+  // chunks, staging and tables.
+  std::shared_ptr<const ExpertBankFile> bankFile;
+  uint64_t bankBytes = 0;
 
   // Deep stores also stream singleton layouts instead of pinning the whole block.
   [[nodiscard]] bool streams(uint32_t layout) const noexcept { return layoutOf.size() > 8 || blocks[layout] > 1; }
@@ -242,6 +250,15 @@ Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
         g.placeBytes[z] = std::max(g.placeBytes[z], g.layouts[layout][z].placeBytes());
       if (g.layouts[layout][z].stored[0]) g.sourcePlanes = 3;
     }
+  g.bankFile = ExpertBankFile::fromEnvironment(shape, static_cast<uint32_t>(streamed.blocks.size()));
+  if (g.bankFile) {
+    // A bank's experts are never loaded, so only a block whose experts stream may have one.
+    for (const ExpertBankPlan &plan : g.bankFile->plans())
+      if (!g.streams(g.layoutOf[plan.block]))
+        throw std::invalid_argument("expert banks need blocks whose experts stream, which block " +
+                                    std::to_string(plan.block) + "'s do not");
+    g.bankBytes = g.bankFile->bytes();
+  }
   return g;
 }
 
@@ -260,7 +277,7 @@ uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape) {
       uint64_t{kCycleRows} * (shape.routerWidth() + 2ULL * shape.routesPerToken()) * sizeof(float);
   return stagingOf(g, shape).bytes() + 2 * uint64_t{blocks} * shape.experts * sizeof(uint32_t) +
          uint64_t{shape.experts} * (sizeof(uint32_t) + 3 * g.sourcePlanes * sizeof(uint64_t)) + 4 * sizeof(uint32_t) +
-         prediction;
+         prediction + g.bankBytes;
 }
 
 // Keep all routes of one full verify lane in each deep store layout. Wider
@@ -353,6 +370,10 @@ struct ExpertStore::Impl {
     // predict its routes.
     ops::QuantizedSegment router, scalarGate;
     metal::MetalBuffer selectionBias;
+    // The banks that hold some of its experts (ops::ExpertBanks) and, of each expert, its slot-table entry, 0 for
+    // one no bank holds; kPinnedSlot is the expert's Block::slot.
+    std::shared_ptr<const ops::ExpertBanks> banks;
+    std::vector<uint32_t> tag;
   };
   // A step's tiles (ops::MoeLoadPart): the grouping's descriptors and count.
   struct PartTiles final {
@@ -454,6 +475,12 @@ struct ExpertStore::Impl {
   void evict(Size &size, uint32_t slot);
   void abandon();
   void fill();
+  // The memory of the banks (Geometry::bankFile), in the order of its plans: allocated, written and tagged
+  // (openBanks), written again after a restore (writeBanks), and the tags set again in the slot tables and
+  // blocks after the tables were cleared (pinBanks).
+  void openBanks();
+  void writeBanks();
+  void pinBanks();
   // The streamed size whose last live elastic chunk goes next, the one with
   // the largest share of its slots above its floor, and the size whose next
   // elastic chunk comes back next, the one with the smallest; kNoSlot when
@@ -570,6 +597,7 @@ struct ExpertStore::Impl {
   ExpertStoreStats counters;
   // The staging and tables (fixedBytes), which counters' bytes count.
   uint64_t fixedBytes = 0;
+  std::vector<metal::MetalBuffer> bankBuffers;
   mutable std::mutex statsMutex;
   ExpertStoreStats published;
   bool released = false;
@@ -618,7 +646,11 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
       const size_t counted = uint64_t{index} * shape.experts + expert;
       const size_t counts = routeCountsPath.empty() ? 2 : static_cast<size_t>(&use - counters.uses);
       if (counts < 2) ++routeCounts[counts][counted];
-      if (const uint32_t slot = block.slot[expert]; slot != kNoSlot) {
+      // An expert a bank holds is resident for good: it takes no slot and is read from none.
+      if (const uint32_t slot = block.slot[expert]; slot == kPinnedSlot) {
+        loadTable[expert] = block.tag[expert];
+        continue;
+      } else if (slot != kNoSlot) {
         size.recycling.touch(slot, serial, chunk);
         loadTable[expert] = slot;
         continue;
@@ -978,6 +1010,62 @@ void ExpertStore::Impl::fill() {
   forgetRepack();
 }
 
+// Allocates each bank's memory (Geometry::bankFile), writes its planes from the sidecar and hands each block its
+// banks, which tag the block's slot-table entries (pinBanks).
+void ExpertStore::Impl::openBanks() {
+  if (!geometry.bankFile) return;
+  const ExpertBankFile &file = *geometry.bankFile;
+  const std::vector<ExpertBankPlan> &plans = file.plans();
+  std::vector<metal::MetalBuffer> views;
+  std::vector<ops::ExpertBank> banks;
+  for (size_t at = 0; at < plans.size(); ++at) {
+    const ExpertBankPlan &plan = plans[at];
+    const metal::MetalBuffer buffer = bankBuffers.emplace_back(backend.allocateBuffer(
+        plan.image.bytes, metal::BufferStorage::Shared,
+        "experts/bank-" + std::to_string(plan.block) + "-" + std::to_string(banks.size())));
+    file.write(backend, plan, buffer);
+    // Each projection's plane0, plane1 (meta's view for a format without one) and meta, as a chunk's regions.
+    for (const auto &projection : plan.planes) {
+      const metal::MetalBuffer meta = backend.view(buffer, projection[2].offset, projection[2].bytes);
+      views.push_back(backend.view(buffer, projection[0].offset, projection[0].bytes));
+      views.push_back(projection[1].bytes ? backend.view(buffer, projection[1].offset, projection[1].bytes) : meta);
+      views.push_back(meta);
+    }
+    banks.push_back(plan.bank);
+    if (at + 1 < plans.size() && plans[at + 1].block == plan.block) continue;
+    Block &block = blocks[plan.block];
+    block.banks = ops::ExpertBanks::of(std::move(views), std::move(banks), shape.experts);
+    views.clear();
+    banks.clear();
+    block.tag.assign(shape.experts, 0);
+    for (uint32_t bank = 0; bank < block.banks->banks().size(); ++bank) {
+      const std::vector<uint32_t> &experts = block.banks->banks()[bank].experts;
+      for (uint32_t local = 0; local < experts.size(); ++local) block.tag[experts[local]] = block.banks->tag(bank, local);
+    }
+  }
+  pinBanks();
+}
+
+// Writes every bank's planes again, after restoreMemory gave their buffers back with undefined contents.
+void ExpertStore::Impl::writeBanks() {
+  if (!geometry.bankFile) return;
+  const std::vector<ExpertBankPlan> &plans = geometry.bankFile->plans();
+  for (size_t at = 0; at < plans.size(); ++at) geometry.bankFile->write(backend, plans[at], bankBuffers[at]);
+}
+
+// Tags the slot-table entry of every expert a bank holds and keeps it out of every cold slot (kPinnedSlot).
+void ExpertStore::Impl::pinBanks() {
+  auto *table = static_cast<uint32_t *>(tables.contents());
+  for (uint32_t index = 0; index < blocks.size(); ++index) {
+    Block &block = blocks[index];
+    for (uint32_t expert = 0; expert < block.tag.size(); ++expert) {
+      if (!block.tag[expert]) continue;
+      block.slot[expert] = kPinnedSlot;
+      table[uint64_t{index} * shape.experts + expert] = block.tag[expert];
+    }
+  }
+}
+
 uint32_t ExpertStore::Impl::shrinkingSize() const {
   std::vector<uint32_t> live;
   for (const Size &size : sizes) live.push_back(size.chunks.liveChunks());
@@ -1096,8 +1184,9 @@ void ExpertStore::Impl::requireBelow(uint32_t index, uint32_t boundary) const {
     if (blocks[block].size != index) continue;
     for (uint32_t expert = 0; expert < shape.experts; ++expert) {
       const uint32_t slot = blocks[block].slot[expert];
-      if ((slot != kNoSlot && slot >= boundary) ||
-          table[uint64_t{block} * shape.experts + expert] != (slot == kNoSlot ? MOE_SLOT_ABSENT : slot))
+      const bool pinned = slot == kPinnedSlot;
+      const uint32_t expected = pinned ? blocks[block].tag[expert] : slot == kNoSlot ? MOE_SLOT_ABSENT : slot;
+      if ((slot != kNoSlot && !pinned && slot >= boundary) || table[uint64_t{block} * shape.experts + expert] != expected)
         throw std::logic_error("block " + std::to_string(block) + "'s expert " + std::to_string(expert) +
                                " is in slot " + std::to_string(slot) + " past the expert slots kept, " +
                                std::to_string(boundary) + ", or its slot table names another");
@@ -1371,6 +1460,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   std::fill_n(static_cast<uint32_t *>(impl.tables.contents()), tableBytes / sizeof(uint32_t), MOE_SLOT_ABSENT);
   impl.loadTables = backend.allocateBuffer(tableBytes, metal::BufferStorage::Shared, "experts/load-slot-tables");
   std::memset(impl.loadTables.contents(), 0, tableBytes);
+  impl.openBanks();
   const auto predictionBuffer = [&](uint64_t perRow, const char *label) {
     return backend.allocateBuffer(uint64_t{kCycleRows} * perRow * sizeof(float),
                                   metal::BufferStorage::Shared, label);
@@ -1452,6 +1542,19 @@ void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
   // them.
   weights.stream = impl.streams(block) ? this : nullptr;
   weights.streamBlock = block;
+  // The experts a bank holds scale their products by 1: a bank's rows carry no scale of their own to stand in for
+  // the cold rows' native one.
+  weights.banks = streamed.banks;
+  if (streamed.banks) {
+    const auto *scales = static_cast<const float *>(weights.expertScales.contents());
+    if (!scales || weights.expertScales.sizeBytes() < 3 * uint64_t{impl.shape.experts} * sizeof(float))
+      throw std::invalid_argument("the expert scales of block " + std::to_string(block) + " cannot be checked against its banks");
+    for (uint32_t expert = 0; expert < impl.shape.experts; ++expert)
+      for (uint32_t z = 0; z < 3; ++z)
+        if (streamed.tag[expert] && scales[z * impl.shape.experts + expert] != 1.0F)
+          throw std::invalid_argument("expert " + std::to_string(expert) + " of block " + std::to_string(block) +
+                                      " has a native scale, which its bank's rows do not carry");
+  }
 }
 
 uint32_t ExpertStore::liveSlots(uint32_t block) const {
@@ -1570,6 +1673,7 @@ void ExpertStore::release() {
   }
   std::fill_n(static_cast<uint32_t *>(impl.tables.contents()), impl.tables.sizeBytes() / sizeof(uint32_t),
               MOE_SLOT_ABSENT);
+  impl.pinBanks();
   // The chunks past the live ones were given back already.
   for (Impl::Size &size : impl.sizes) {
     for (uint32_t chunk = 0; chunk < size.chunks.liveChunks(); ++chunk) impl.backend.releaseMemory(size.buffers[chunk]);
@@ -1578,6 +1682,7 @@ void ExpertStore::release() {
     size.recycling.reset();
   }
   impl.backend.releaseMemory(impl.staging);
+  for (const metal::MetalBuffer &bank : impl.bankBuffers) impl.backend.releaseMemory(bank);
   impl.forgetRepack();
   impl.counters.resident = 0;
   impl.released = true;
@@ -1591,6 +1696,7 @@ bool ExpertStore::restore(const metal::AllocationAdmission &admit) {
   if (!impl.released) throw std::logic_error("expert memory is not released");
   // The floor chunks and the staging come back in one part, or none of them.
   std::vector<const metal::MetalBuffer *> floor{&impl.staging};
+  for (const metal::MetalBuffer &bank : impl.bankBuffers) floor.push_back(&bank);
   for (const Impl::Size &size : impl.sizes)
     for (uint32_t chunk = 0; chunk < size.chunkLayout.floorChunks; ++chunk) floor.push_back(&size.buffers[chunk]);
   uint64_t bytes = 0;
@@ -1622,6 +1728,7 @@ bool ExpertStore::restore(const metal::AllocationAdmission &admit) {
   }
   impl.released = false;
   impl.countLive();
+  impl.writeBanks();
   impl.fill();
   impl.publish();
   return true;

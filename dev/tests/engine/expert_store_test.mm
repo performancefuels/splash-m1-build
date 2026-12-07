@@ -36,6 +36,7 @@
 #include "TestAdmission.hpp"
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
+#include "TestGguf.hpp"
 #include "TestMethodReplacement.hpp"
 #include "TestStderr.hpp"
 #include "metal/CommandGraph.hpp"
@@ -57,6 +58,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -2053,16 +2055,118 @@ int streamedNineBlockShrinkBelowExperts(MetalBackend &backend, const MoeShape &s
 
 } // namespace
 
+// The same stock route includes a cold expert and both pinned precisions.
+// Independently decoded donor values determine the weighted output.
+int pinnedBanks(MetalBackend &backend, const std::filesystem::path &directory) {
+  namespace gg = splash::test::gguf;
+  constexpr MoeShape shape{256, 512, 3, 256};
+  constexpr uint32_t width = shape.hiddenSize;
+  Model model = makeModel(backend, shape, IQ2S, true, true);
+  // All logits tie: the stock router takes 0, 1 and 2 in order.
+  model.router.values.assign(shape.experts * width, 0);
+  model.weights.router = floatSegment(backend, model.router.values, shape.experts, width);
+  model.scales.assign(3 * shape.experts, 1);
+  model.weights.expertScales = upload(backend, model.scales.data(), model.scales.size() * sizeof(float), "unit-scales");
+  ExpertFile cold(model, directory / "experts.bin");
+  std::vector<gg::Key> keys{gg::stringKey("general.architecture", "splash-expert-banks")};
+  std::vector<gg::Tensor> tensors;
+  std::array<std::array<Tensor, 3>, 2> hot;
+  constexpr Fmt formats[] = {Q4K, Q6K};
+  constexpr const char *names[] = {"gate", "up", "down"};
+  for (uint32_t bank = 0; bank < hot.size(); ++bank) {
+    const std::string prefix = "blk.0.bank." + std::to_string(bank);
+    keys.push_back(gg::int32ArrayKey(prefix + ".ids", {static_cast<int32_t>(bank + 1)}));
+    for (uint32_t z = 0; z < 3; ++z) {
+      Tensor &t = hot[bank][z];
+      t = quantized(backend, formats[bank], width, width);
+      tensors.push_back({prefix + "." + names[z], {width, width, 1}, kQuantFormats[formats[bank]].ggml_type, t.native});
+    }
+  }
+  const auto path = directory / "bank.gguf";
+  splash::test::writeFile(path, gg::file(keys, tensors));
+  if (setenv("SPLASH_EXPERT_BANKS", path.c_str(), 1)) throw std::runtime_error("cannot select the test expert bank");
+  auto options = storeOptions(arenaBytes(model, 768) + kSpareBytes, cold.blocks, shape);
+  options.floorBytes = ExpertStore::minimumBytes(cold.blocks, shape);
+  options.elasticChunkBytes = 2 << 20;
+  ExpertStore store(backend, cold.blocks, shape, options);
+  // The store holds the sidecar's identity from here on.
+  unsetenv("SPLASH_EXPERT_BANKS");
+  // The next block's routing is predicted from its bound router.
+  auto streamed = model.weights, next = model.weights;
+  store.bind(1, next);
+  store.bind(0, streamed);
+  growToCap(store);
+  Buffers b;
+  freshRows(backend, b, shape);
+  b.input.assign(kMaximumRows * width, 0);
+  b.residual.assign(b.input.size(), 0);
+  for (uint32_t r = 0; r < kMaximumRows; ++r) b.input[r * width] = 1.0f;
+  b.moe.input = bfloatBuffer(backend, b.input, "bank-input");
+  b.moe.residual = bfloatBuffer(backend, b.residual, "bank-residual");
+  const auto check = [&](const StepPlan &step, uint64_t wantReads) {
+    const auto stock = runWeights(backend, model.weights, b, step);
+    const uint32_t routes = step.plan.rows() * shape.routesPerToken();
+    const auto *ids = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
+    const auto *weights = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
+    const std::vector<uint32_t> choice(ids, ids + routes);
+    const std::vector<float> mix(weights, weights + routes);
+    const auto reads = [&] { const auto s = store.stats(); return s.uses[0].read + s.uses[1].read; };
+    const auto before = reads();
+    const auto result = runWeights(backend, streamed, b, step);
+    require(reads() - before == wantReads, "a pinned expert read its cold slot");
+    ids = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
+    weights = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
+    require(std::equal(choice.begin(), choice.end(), ids) && std::equal(mix.begin(), mix.end(), weights),
+            "an overlay changed the stock route");
+    require(choice[0] == 0 && choice[1] == 1 && choice[2] == 2 && result != stock,
+            "the stock route did not exercise both higher-precision banks");
+    std::array<std::array<float, width>, 4> intermediate{};
+    for (uint32_t e = 0; e < 4; ++e) {
+      const auto &t = e == 0 ? model.routed : e < 3 ? hot[e - 1] : model.shared;
+      for (uint32_t i = 0; i < width; ++i) {
+        const double g = t[0].row(i)[0];
+        intermediate[e][i] = bf16(t[1].row(i)[0] * g / (1.0 + std::exp(-g)));
+      }
+    }
+    for (uint32_t r = 0; r < step.plan.rows(); ++r)
+      for (uint32_t j = 0; j < width; ++j) {
+        double value = 0, magnitude = 0;
+        for (uint32_t e = 0; e < 4; ++e) {
+          const auto &t = e == 0 ? model.routed : e < 3 ? hot[e - 1] : model.shared;
+          double sum = 0;
+          for (uint32_t k = 0; k < width; ++k) sum += intermediate[e][k] * t[2].row(j)[k];
+          const double contribution = bf16(sum) * mix[r * 4 + e];
+          value += contribution;
+          magnitude += std::abs(contribution);
+        }
+        __bf16 actual{};
+        std::memcpy(&actual, &result[r * width + j], sizeof(actual));
+        require(std::abs(float(actual) - bf16(value)) <= 0.015 * magnitude + 0.0001,
+                "mixed expert output differs from the decoded donor weights");
+      }
+  };
+  check(decodeStep(backend, shape, 1, 1), 1);
+  require(store.releaseToFloor() > 0, "the cold cache had no elastic memory to release");
+  check(prefillStep(backend, shape, 32), 0);
+  store.release();
+  require(store.restore(splash::test::admitAll), "restore refused the pinned expert floor");
+  check(decodeStep(backend, shape, 1, 1), 1);
+  std::cout << "pinned expert banks: PASS\n";
+  return 0;
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool slotBudget = argc == 3 && std::string_view(argv[2]) == "--slot-budget";
-    if (argc != 2 && !slotBudget) {
-      std::cerr << "usage: expert_store_test <metallib> [--slot-budget]\n";
+    const bool pinned = argc == 3 && std::string_view(argv[2]) == "--pinned-banks";
+    if (argc != 2 && !slotBudget && !pinned) {
+      std::cerr << "usage: expert_store_test <metallib> [--slot-budget|--pinned-banks]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
+      if (pinned) return pinnedBanks(backend, directory.path());
       if (slotBudget)
         return streamedCoalescedSmallLayouts(backend, kShapes[1], directory.path()) ||
                streamedNineBlockShrinkBelowExperts(backend, kShapes[1], directory.path());

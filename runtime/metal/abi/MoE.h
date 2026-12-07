@@ -231,6 +231,34 @@ static_assert(sizeof(MoeGatherParams) == 8,
 #define MOE_EXPERT_CHUNK_ADDRESSES 9u
 #define MOE_EXPERT_MAX_CHUNKS 48u
 
+// A block may hold a few of its routed experts in banks (ops::ExpertBanks): compact permanent
+// planes of formats of their own, a bank per MOE_BANKS, which no cold slot or load touches. The
+// slot-table entry of such an expert is MOE_SLOT_BANK, not MOE_SLOT_ABSENT's bit, and names
+// everything the passes need to reach its planes: its place in its bank (MOE_BANK_LOCAL_BITS),
+// the bank and the formats of its gate, up and down (MOE_BANK_FORMAT_BITS each). A pass of a
+// banked block (the kernels' `_banked` instances) takes an address table whose first
+// MOE_BANK_ADDRESSES entries are the banks' planes, MOE_EXPERT_CHUNK_ADDRESSES a bank in the
+// chunks' order, and the chunks' from then on.
+#define MOE_SLOT_BANK 0x40000000u
+#define MOE_BANKS 2u
+#define MOE_BANK_ADDRESSES (MOE_BANKS * MOE_EXPERT_CHUNK_ADDRESSES)
+#define MOE_BANK_LOCAL_BITS 10u
+#define MOE_BANK_FORMAT_BITS 6u
+static_assert(GGUF_FMT_COUNT <= (1u << MOE_BANK_FORMAT_BITS), "a bank's formats fit a slot-table entry");
+static_assert(MOE_BANK_LOCAL_BITS + 1 + 3 * MOE_BANK_FORMAT_BITS < 30u, "a bank's entry fits below MOE_SLOT_BANK");
+constexpr inline uint32_t moe_bank_tag(uint32_t bank, uint32_t local, uint32_t gate, uint32_t up, uint32_t down) {
+  return MOE_SLOT_BANK | local | bank << MOE_BANK_LOCAL_BITS |
+         gate << (MOE_BANK_LOCAL_BITS + 1) | up << (MOE_BANK_LOCAL_BITS + 1 + MOE_BANK_FORMAT_BITS) |
+         down << (MOE_BANK_LOCAL_BITS + 1 + 2 * MOE_BANK_FORMAT_BITS);
+}
+constexpr inline bool moe_slot_banked(uint32_t slot) { return slot & MOE_SLOT_BANK; }
+constexpr inline uint32_t moe_bank_of(uint32_t slot) { return slot >> MOE_BANK_LOCAL_BITS & 1u; }
+constexpr inline uint32_t moe_bank_local(uint32_t slot) { return slot & ((1u << MOE_BANK_LOCAL_BITS) - 1u); }
+// The format of projection `projection` (0 gate, 1 up, 2 down) of a banked expert.
+constexpr inline uint32_t moe_bank_format(uint32_t slot, uint32_t projection) {
+  return slot >> (MOE_BANK_LOCAL_BITS + 1 + projection * MOE_BANK_FORMAT_BITS) & ((1u << MOE_BANK_FORMAT_BITS) - 1u);
+}
+
 // A GGUF expert pass of one projection (the down pass,
 // moe_expert_gguf_m<rows>_down; kernels/common/moe_gguf_expert_tile.h):
 // routed expert e's planes start at row local * output_size of the

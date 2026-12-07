@@ -74,6 +74,14 @@
 // source was written) frees the slots of the experts it had not repacked and
 // fails its command; every later load fails too.
 //
+// Experts a sidecar names (model/ExpertBankFile.hpp, SPLASH_EXPERT_BANKS) live in banks beside the slots: compact
+// permanent planes, in formats of their own, which the store writes when it opens and restores and which the
+// expert passes reach by the tag the store keeps for each in its block's slot table (ops::ExpertBanks). Such an
+// expert takes no slot, is never read or read ahead, and no recycling, shrink or growth touches it; its block
+// routes, groups and weights it as any other. The banks' bytes are fixed bytes of the store (fixedBytes,
+// minimumBytes), and release() gives them back and restore() writes them again. A store whose environment names
+// no sidecar is as it was.
+//
 // Threads: bind() runs while the model loads, before any command; addLoad()
 // on the thread that encodes a command, reading only what construction and
 // bind() set and which chunks are live, which changes between commands; the

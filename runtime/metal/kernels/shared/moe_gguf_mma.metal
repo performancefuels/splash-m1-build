@@ -131,7 +131,7 @@ template <ushort Rows, class Body> inline void moe_mma_live_rows(uint rows, Body
 
 // The down pass: projection 2 of the tiles' experts over the intermediate into bf16 outputs. Threadgroup (x, y)
 // computes 64 columns of tile y of the pass's range, two simdgroups of 32 columns each.
-template <ushort Rows, uint Shared>
+template <ushort Rows, uint Shared, bool Banked = false>
 kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
                                      device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
                                      device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
@@ -147,8 +147,9 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
   const MoeGgufSegment s =
-      moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
-                               slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1, smeta);
+      moe_gguf_segment<Shared, Banked>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format,
+                                       p.shared_format, slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1,
+                                       smeta);
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 2);
   device bfloat *x = input + ulong(tile.first_row) * p.input_size;
   const ulong out = ulong(tile.first_row) * p.output_size;
@@ -169,12 +170,12 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
       output[out + ulong(row) * p.output_size + origin + simd_lane] = bfloat(sums[row] * scale);
     return;
   }
-  if (moe_mma_grid_column_pass<Rows, 2>() && moe_column_tile(tiles, t) &&
+  if (moe_mma_grid_column_pass<Rows, Banked ? 4 : 2>() && moe_column_tile(tiles, t) &&
       moe_mma_grid_column_format<Rows>(s.format)) {
     // The column formats but Q2_0 (moe_mma_grid_column_pass): the grids' constant tables, or NVFP4's and IQ4_NL's
     // pair tables, which every thread fills first.
     float sums[GGUF_COLUMN_ROWS];
-    moe_mma_grid_column<Rows, 2>(s.format, [&](auto f) {
+    moe_mma_grid_column<Rows, Banked ? 4 : 2>(s.format, [&](auto f) {
       quant_pair_table<decltype(f)>(tl, thread_index, GGUF_STAGED_THREADS);
       column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>([&](uint r) { return x + ulong(r) * p.input_size; },
                                                            tile.rows, p.input_size, s.w0, s.w1, s.meta,
@@ -188,7 +189,7 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
     constexpr uint FM = decltype(fragments)::value;
     float2 acc[FN][FM];
     zero(acc);
-    moe_mma_formats<2>()(s.format, [&](auto f) {
+    moe_mma_formats<Banked ? 4 : 2>()(s.format, [&](auto f) {
       typedef decltype(f) F;
       quant_pair_table<F>(tl, thread_index, GGUF_STAGED_THREADS);
       accumulate<F, FM>(x, s.w0, s.w1, s.meta, p.input_size, origin, stage + simd_group * kSimdgroupStage, tl,
@@ -215,6 +216,12 @@ template [[host_name("moe_expert_gguf_mma_m32_down_s2")]] kernel MoeExpertGgufMm
 
 template [[host_name("moe_expert_gguf_mma_m8_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<8, 0>;
 template [[host_name("moe_expert_gguf_mma_m32_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<32, 0>;
+// The banked passes (ops::ExpertBanks, metal/abi/MoE.h), which decode their routed, shared and banks' formats
+// (function constants 0-3, ops/MoE.cpp).
+template [[host_name("moe_expert_gguf_mma_m8_down_banked")]] kernel MoeExpertGgufMmaDownKernel
+    moe_expert_gguf_mma_down<8, 1, true>;
+template [[host_name("moe_expert_gguf_mma_m32_down_banked")]] kernel MoeExpertGgufMmaDownKernel
+    moe_expert_gguf_mma_down<32, 1, true>;
 
 // Gate and up in one pass: the bindings and grid of moe_expert_gguf_m<rows>_gate_up (kernels/shared/moe_gguf.metal),
 // threadgroup (x, y) a gate and an up simdgroup on the same 32 columns of tile y of the pass's range. The gate
@@ -231,7 +238,7 @@ template [[host_name("moe_expert_gguf_mma_m32_down_s0")]] kernel MoeExpertGgufMm
 // lanes. IQ2_XXS and IQ2_S gate and up run column_dot on their own simdgroups, which beat their pair at pooled routing
 // (a verify's rows sharing their experts) on an M2 Max; their decode layer runs 8 to 32 rows 16-19% faster at random
 // routing and 1-4% at pooled than on the 8-row MMA. Other tiles run the MMAs that hold their live rows.
-template <ushort Rows, ushort Tables, uint Shared, bool Softcap = false, uint Routes = 0>
+template <ushort Rows, ushort Tables, uint Shared, bool Softcap = false, uint Routes = 0, bool Banked = false>
 kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
                                         device const MoeTileDescriptor *tiles [[buffer(1)]],
                                         device const uint *tile_count [[buffer(2)]], device uchar *gsw0 [[buffer(3)]],
@@ -250,12 +257,12 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
-  const MoeGgufSegment gs = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,
-                                                     p.gate_routed_format, p.gate_shared_format, slots, chunks,
-                                                     p.floor_slots, p.chunk_slots, 0, gsw0, gsw1, gsmeta);
-  const MoeGgufSegment us = moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size,
-                                                     p.up_routed_format, p.up_shared_format, slots, chunks,
-                                                     p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
+  const MoeGgufSegment gs = moe_gguf_segment<Shared, Banked>(tile.expert, p.experts, p.input_size, p.output_size,
+                                                             p.gate_routed_format, p.gate_shared_format, slots, chunks,
+                                                             p.floor_slots, p.chunk_slots, 0, gsw0, gsw1, gsmeta);
+  const MoeGgufSegment us = moe_gguf_segment<Shared, Banked>(tile.expert, p.experts, p.input_size, p.output_size,
+                                                             p.up_routed_format, p.up_shared_format, slots, chunks,
+                                                             p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
   const uint K = p.input_size, N = p.output_size;
   static_assert(!Routes || (Rows == 8 && Shared == 0), "direct input uses one routed fragment");
   device bfloat *x = Routes ? input : input + ulong(tile.first_row) * K;
@@ -410,6 +417,15 @@ using MoeExpertGgufMmaGateUpKernel = void(device bfloat *, device const MoeTileD
 MOE_MMA_GATE_UP(8)
 MOE_MMA_GATE_UP(32)
 #undef MOE_MMA_GATE_UP
+// The banked passes (ops::ExpertBanks).
+#define MOE_MMA_GATE_UP_BANKED(R)                                                                               \
+  template [[host_name("moe_expert_gguf_mma_m" #R "_gate_up_banked")]] kernel MoeExpertGgufMmaGateUpKernel      \
+      moe_expert_gguf_mma_gate_up<R, 1, 1, false, 0, true>;                                                     \
+  template [[host_name("moe_expert_gguf_mma_m" #R "_gate_up_mixed_banked")]] kernel MoeExpertGgufMmaGateUpKernel \
+      moe_expert_gguf_mma_gate_up<R, 2, 1, false, 0, true>;
+MOE_MMA_GATE_UP_BANKED(8)
+MOE_MMA_GATE_UP_BANKED(32)
+#undef MOE_MMA_GATE_UP_BANKED
 
 template [[host_name("moe_expert_gguf_mma_m8_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufMmaGateUpKernel
     moe_expert_gguf_mma_gate_up<8, 1, 0, true>;

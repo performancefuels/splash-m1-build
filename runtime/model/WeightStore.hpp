@@ -39,6 +39,11 @@ struct WeightFileRecord final {
   std::string formats{};
 };
 
+// The environment variable that selects a MoE store's expert banks (model/ExpertBankFile.hpp): a model loaded
+// beside one computes other outputs from its files, so the file's identity names its manifest fingerprint
+// (weightManifestFingerprint).
+inline constexpr const char *kExpertBanksEnvironment = "SPLASH_EXPERT_BANKS";
+
 // The lowercase hex SHA-256 of bytes or text.
 [[nodiscard]] std::string weightDigest(std::span<const uint8_t> bytes);
 [[nodiscard]] std::string weightDigest(std::string_view text);

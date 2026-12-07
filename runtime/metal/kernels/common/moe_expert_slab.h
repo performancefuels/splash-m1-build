@@ -76,7 +76,9 @@ inline MoeGgufSegment moe_gguf_planes(constant QuantFormat &f, uint format, devi
   return {w0 + row * groups * f.plane0_bytes, w1 + row * groups * f.plane1_bytes,
           meta + row * (groups / f.meta_groups) * f.meta_bytes, format};
 }
-template <uint Shared>
+// A banked pass (Banked, the `_banked` kernels; metal/abi/MoE.h) reads the slot-table entry of an expert in a bank
+// (MOE_SLOT_BANK) for its bank, place and formats, and finds the chunks after the bank addresses of its table.
+template <uint Shared, bool Banked = false>
 inline MoeGgufSegment moe_gguf_segment(uint expert, uint experts, uint input_size, uint output_size,
                                        uint routed_format, uint shared_format, device const uint *slots,
                                        constant ulong *chunks, uint floor_slots, uint chunk_slots, uint projection,
@@ -88,8 +90,20 @@ inline MoeGgufSegment moe_gguf_segment(uint expert, uint experts, uint input_siz
     return moe_gguf_planes(f, shared_format, shared_w0, shared_w1, shared_meta, ulong(slice) * output_size,
                            input_size / 32);
   }
+  const uint slot = slots[expert];
+  if constexpr (Banked) {
+    if (moe_slot_banked(slot)) {
+      const uint format = moe_bank_format(slot, projection);
+      constant QuantFormat &f = kQuantFormats[format];
+      constant ulong *regions = chunks + moe_bank_of(slot) * MOE_EXPERT_CHUNK_ADDRESSES + projection * 3;
+      return moe_gguf_planes(f, format, reinterpret_cast<device uchar *>(regions[0]),
+                             reinterpret_cast<device uchar *>(regions[1]), reinterpret_cast<device uchar *>(regions[2]),
+                             ulong(moe_bank_local(slot)) * output_size, input_size / 32);
+    }
+    chunks += MOE_BANK_ADDRESSES;
+  }
   constant QuantFormat &f = kQuantFormats[routed_format];
-  const MoeExpertChunk c = moe_expert_chunk(chunks, floor_slots, chunk_slots, slots[expert], projection);
+  const MoeExpertChunk c = moe_expert_chunk(chunks, floor_slots, chunk_slots, slot, projection);
   return moe_gguf_planes(f, routed_format, c.w0, c.w1, c.meta, ulong(c.local) * output_size, input_size / 32);
 }
 

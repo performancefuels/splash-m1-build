@@ -69,6 +69,8 @@ void validate(const BlockMoeWeights &weights, MoeShape shape) {
   if (weights.chunks.empty()) throw std::invalid_argument("MoE routed experts have no chunks");
   if (!weights.chunks.checkedFor(weights.slots, weights.gate.routed, weights.up.routed, weights.down.routed))
     throw std::invalid_argument("MoE expert chunks were checked for another block");
+  // A bank's experts are never loaded, so only a store that streams the block's experts tags them.
+  if (weights.banks && !weights.stream) throw std::invalid_argument("MoE expert banks need a streamed block");
 }
 
 MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows, bool int8Passes, bool narrow) {
@@ -129,6 +131,18 @@ std::array<uint32_t, Count> passFormats(std::array<uint32_t, Count> formats) {
   return formats;
 }
 
+// A banked pass's, whose routed, shared and banks' formats are as many as four distinct (moe_gguf.metal's
+// moe_formats<4>): the pass decodes no other.
+std::array<uint32_t, 4> bankedPassFormats(std::vector<uint32_t> formats) {
+  std::sort(formats.begin(), formats.end());
+  formats.erase(std::unique(formats.begin(), formats.end()), formats.end());
+  if (formats.size() > 4) throw std::invalid_argument("a banked MoE pass decodes more than four formats");
+  std::array<uint32_t, 4> constants;
+  constants.fill(formats.back());
+  std::copy(formats.begin(), formats.end(), constants.begin());
+  return constants;
+}
+
 // The expert passes over the grouped tiles `range` names (MOE_TILES_*), each
 // on the grid of those live tiles that the grouping wrote (MoeTileCount),
 // within the column tiles of `group` and maximumTiles(), the routed experts in
@@ -173,32 +187,60 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                                                                     slots, slots)};
   };
   const BlockExpertProjection gate = sharedOf(weights.gate), up = sharedOf(weights.up), down = sharedOf(weights.down);
-  // One pair table where gate and up share their formats, one each otherwise.
-  const bool mixed = gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId;
   const std::string activation(compiledRouting(shape).activationSuffix);
+  // A block of banks runs the `_banked` instances (moe_gguf.metal, moe_gguf_mma.metal): of the tile rows, one K
+  // partition and one SiLU-gated shared slice they are compiled for.
+  const ExpertBanks *banks = weights.banks.get();
+  if (banks && (direct || gateUpPartitions != 1 || downPartitions != 1 || !slices.empty() || !activation.empty() ||
+                plan.configuration().int8Passes || (mma ? plan.tileRows() != 8 && plan.tileRows() != 32
+                                                        : plan.tileRows() > 32)))
+    throw std::invalid_argument("MoE expert banks have no kernel for the plan's passes");
+  const char *banked = banks ? "_banked" : "";
+  // The formats each pass decodes: its routed and shared experts' and its banks'. One pair table where gate and up
+  // share theirs, one each otherwise.
+  std::vector<uint32_t> gateUpFormats{gate.routed.formatId, gate.shared.formatId, up.routed.formatId,
+                                      up.shared.formatId};
+  std::vector<uint32_t> downFormats{down.routed.formatId, down.shared.formatId};
+  bool mixed = gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId;
+  if (banks)
+    for (const ExpertBank &bank : banks->banks()) {
+      gateUpFormats.insert(gateUpFormats.end(), {bank.formats[0], bank.formats[1]});
+      downFormats.push_back(bank.formats[2]);
+      mixed = mixed || bank.formats[0] != bank.formats[1];
+    }
   metal::BufferList gateUpBuffers{
       (direct || plan.narrow()) ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
       direct ? scratch.groupedRoutes : gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
       up.shared.plane0, up.shared.plane1Slot(), up.shared.meta, scratch.expertIntermediate, slots, weights.expertScales};
   // Only staged kernels bind grouped routes in a separate slot.
   if (!mma) gateUpBuffers.push_back(scratch.groupedRoutes);
-  graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + (direct ? "_routed8" : ""),
+  graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + (direct ? "_routed8" : "") + banked,
             std::move(gateUpBuffers),
             MoeGgufGateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId, gate.shared.formatId,
                                 up.routed.formatId, up.shared.formatId, floorSlots, chunkSlots, range,
                                 plan.narrow() ? plan.rows() : 0, shape.routesPerToken()},
             {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
-  graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
-  graph.addresses(weights.chunks.planes());
+  if (banks) {
+    graph.specialize(bankedPassFormats(gateUpFormats));
+    graph.addresses(banks->addresses(weights.chunks));
+  } else {
+    graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
+    graph.addresses(weights.chunks.planes());
+  }
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
-  graph.add(kernel(downPartitions) + "_down" + slices,
+  graph.add(kernel(downPartitions) + "_down" + slices + banked,
             {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
              down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, slots, weights.expertScales},
             MoeGgufExpertParams{intermediate, hidden, shape.experts, down.routed.formatId, down.shared.formatId,
                                 floorSlots, chunkSlots, range},
             {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS * downPartitions, 1, 1});
-  graph.specialize(passFormats<2>({down.routed.formatId, down.shared.formatId}));
-  graph.addresses(weights.chunks.planes());
+  if (banks) {
+    graph.specialize(bankedPassFormats(downFormats));
+    graph.addresses(banks->addresses(weights.chunks));
+  } else {
+    graph.specialize(passFormats<2>({down.routed.formatId, down.shared.formatId}));
+    graph.addresses(weights.chunks.planes());
+  }
 }
 
 } // namespace
@@ -238,7 +280,10 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, 
   const bool mma = plan.configuration().ggufTile == MoeGgufTile::Mma;
   const uint32_t gf = shape.sharedSlices ? weights.gate.shared.formatId : weights.gate.routed.formatId;
   const uint32_t uf = shape.sharedSlices ? weights.up.shared.formatId : weights.up.routed.formatId;
-  const std::array formats{weights.gate.routed.formatId, gf, weights.up.routed.formatId, uf};
+  // Every format the pass decodes, a block's banks' too.
+  std::vector<uint32_t> formats{weights.gate.routed.formatId, gf, weights.up.routed.formatId, uf};
+  if (weights.banks)
+    for (const ExpertBank &bank : weights.banks->banks()) formats.insert(formats.end(), {bank.formats[0], bank.formats[1]});
   const bool split = mma && std::ranges::all_of(formats, [&](uint32_t f) {
     return moe_mma_split_format(f, plan.tileRows());
   });
@@ -681,6 +726,50 @@ ExpertChunks residentExpertChunks(const BlockMoeWeights &weights) {
     planes.insert(planes.end(), {projection->routed.plane0, projection->routed.plane1Slot(), projection->routed.meta});
   return ExpertChunks::of(std::move(planes), weights.slots, weights.slots, weights.slots, weights.gate.routed,
                           weights.up.routed, weights.down.routed);
+}
+
+std::shared_ptr<const ExpertBanks> ExpertBanks::of(std::vector<metal::MetalBuffer> planes,
+                                                   std::vector<ExpertBank> banks, uint32_t experts) {
+  if (banks.empty() || banks.size() > MOE_BANKS || planes.size() != banks.size() * MOE_EXPERT_CHUNK_ADDRESSES)
+    throw std::invalid_argument("MoE expert banks take 1 to " + std::to_string(MOE_BANKS) + " banks of " +
+                                std::to_string(MOE_EXPERT_CHUNK_ADDRESSES) + " planes");
+  std::vector<uint8_t> named(experts, 0);
+  for (const ExpertBank &bank : banks) {
+    if (bank.experts.empty() || bank.experts.size() > (1u << MOE_BANK_LOCAL_BITS))
+      throw std::invalid_argument("a MoE expert bank holds 1 to " + std::to_string(1u << MOE_BANK_LOCAL_BITS) +
+                                  " experts");
+    for (const uint32_t format : bank.formats)
+      if (format >= GGUF_FMT_COUNT) throw std::invalid_argument("a MoE expert bank is not planes of a GGUF format");
+    for (const uint32_t expert : bank.experts) {
+      if (expert >= experts || named[expert]++)
+        throw std::invalid_argument("MoE expert " + std::to_string(expert) + " is past the block's or in two banks");
+    }
+  }
+  for (const metal::MetalBuffer &view : planes)
+    if (!view) throw std::invalid_argument("a MoE expert bank plane has no buffer");
+  auto result = std::make_shared<ExpertBanks>();
+  result->planes_ = std::move(planes);
+  // A block of one bank names the same planes for the second, which no slot-table entry reaches.
+  for (size_t at = 0; result->planes_.size() < MOE_BANK_ADDRESSES; ++at) result->planes_.push_back(result->planes_[at]);
+  result->banks_ = std::move(banks);
+  return result;
+}
+
+uint32_t ExpertBanks::tag(uint32_t bank, uint32_t local) const {
+  const ExpertBank &held = banks_.at(bank);
+  if (local >= held.experts.size()) throw std::out_of_range("a MoE expert bank has no such place");
+  return moe_bank_tag(bank, local, held.formats[0], held.formats[1], held.formats[2]);
+}
+
+std::shared_ptr<const std::vector<metal::MetalBuffer>> ExpertBanks::addresses(const ExpertChunks &chunks) const {
+  const std::shared_ptr<const std::vector<metal::MetalBuffer>> &live = chunks.planes();
+  if (!live) throw std::invalid_argument("MoE expert banks have no chunks");
+  const std::lock_guard lock(mutex_);
+  for (const auto &[chunk, table] : tables_)
+    if (chunk == live) return table;
+  auto table = std::make_shared<std::vector<metal::MetalBuffer>>(planes_);
+  table->insert(table->end(), live->begin(), live->end());
+  return tables_.emplace_back(live, std::move(table)).second;
 }
 
 MoePlan MoE::plan(MoeShape shape, uint32_t rows, MoeConfig config) {

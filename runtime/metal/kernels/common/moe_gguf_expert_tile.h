@@ -53,7 +53,8 @@ inline float moe_partition_total(threadgroup half *stage, uint half_index, uint 
 // pass decodes (moe_gguf.metal's moe_formats, every format for gguf-moe's reference). Without `column_tiles` every tile
 // runs the staged tile (moe_gguf.metal's kMoeColumnTiles). Each sum is its expert's scale of the projection
 // (moe_expert_scale) times the products'.
-template <ushort Rows, uint Shared, uint Projection, ushort Partitions, class Store, class Formats = any_quant_format>
+template <ushort Rows, uint Shared, uint Projection, ushort Partitions, bool Banked = false, class Store,
+          class Formats = any_quant_format>
 inline void moe_gguf_expert_tile(device bfloat *input, device const MoeTileDescriptor *tiles,
                                  device const uint *tile_count, device uchar *sw0, device uchar *sw1,
                                  device uchar *smeta, device const uint *slots, device const float *expert_scales,
@@ -64,8 +65,9 @@ inline void moe_gguf_expert_tile(device bfloat *input, device const MoeTileDescr
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
   const MoeGgufSegment s =
-      moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
-                               slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0, sw1, smeta);
+      moe_gguf_segment<Shared, Banked>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format,
+                                       p.shared_format, slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0,
+                                       sw1, smeta);
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, Projection);
   device bfloat *x = input + ulong(tile.first_row) * p.input_size;
   const ulong out = ulong(tile.first_row) * p.output_size;

@@ -5,11 +5,15 @@
 #include "model/GgufFile.hpp"
 #include "model/GgufImage.hpp"
 #include "model/GgufImageLayout.hpp"
+#include "model/WeightSource.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <cstdlib>
+#include <filesystem>
 #include <sstream>
 #include <tuple>
 #include <utility>
@@ -225,6 +229,13 @@ std::string weightManifestFingerprint(
                   << '\t' << record.magic << '\t' << record.layer << '\t'
                   << record.type << '\t' << record.contentIdentity << '\t'
                   << weightDigest(record.formats) << '\n';
+    }
+    // The experts a sidecar of banks holds (SPLASH_EXPERT_BANKS) change what the same files compute, so a model
+    // loaded beside one names the sidecar as it was opened: its device, inode, size and modification time.
+    if (const char *banks = std::getenv(kExpertBanksEnvironment); banks && *banks) {
+        canonical << "expert-banks";
+        for (const int64_t part : WeightSource(std::filesystem::path(banks)).identity()) canonical << '\t' << part;
+        canonical << '\n';
     }
     return weightDigest(canonical.str());
 }

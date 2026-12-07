@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -230,6 +231,44 @@ private:
   std::array<Routed, 3> routed_{}; // gate, up, down
 };
 
+// One bank of a block (ExpertBanks): the formats of its gate, up and down planes (GGUF_FMT_*) and the routed
+// experts it holds, in the order of its planes' places.
+struct ExpertBank final {
+  std::array<uint32_t, 3> formats{};
+  std::vector<uint32_t> experts;
+};
+
+// A block's routed experts that live in banks (metal/abi/MoE.h MOE_SLOT_BANK) rather than in the cold slots its
+// store recycles: at most MOE_BANKS banks of compact planes, each projection's planes in the order of the
+// expert chunks' views (MOE_EXPERT_CHUNK_ADDRESSES to a bank), which nothing but the store's restore writes.
+// The expert passes of such a block run the `_banked` kernels, which reach the banks through the first
+// MOE_BANK_ADDRESSES entries of their address table (addresses) and read each banked expert's bank, place and
+// formats from its slot-table entry (tag). The store sets those entries; the router, the grouping and the
+// routing weights never see a bank.
+class ExpertBanks final {
+public:
+  // `planes` holds MOE_EXPERT_CHUNK_ADDRESSES views for each of `banks` (one or MOE_BANKS), gate's, up's and
+  // down's plane0, plane1 (meta's view for a format without one) and meta. Throws std::invalid_argument for
+  // another count, a bank of no expert, of a format of no planes or of more experts than a slot-table entry
+  // places, or an expert named twice or past `experts`.
+  [[nodiscard]] static std::shared_ptr<const ExpertBanks> of(std::vector<metal::MetalBuffer> planes,
+                                                             std::vector<ExpertBank> banks, uint32_t experts);
+  [[nodiscard]] const std::vector<ExpertBank> &banks() const noexcept { return banks_; }
+  // The slot-table entry of the expert at place `local` of bank `bank`.
+  [[nodiscard]] uint32_t tag(uint32_t bank, uint32_t local) const;
+  // The address table of the banked passes over `chunks`: the banks' planes, then the live chunks'.
+  [[nodiscard]] std::shared_ptr<const std::vector<metal::MetalBuffer>> addresses(const ExpertChunks &chunks) const;
+
+private:
+  std::vector<metal::MetalBuffer> planes_;
+  std::vector<ExpertBank> banks_;
+  // One table per count of live chunks a store gave this block's chunks, by the chunks' own table.
+  mutable std::mutex mutex_;
+  mutable std::vector<std::pair<std::shared_ptr<const std::vector<metal::MetalBuffer>>,
+                                std::shared_ptr<const std::vector<metal::MetalBuffer>>>>
+      tables_;
+};
+
 struct MoeScratch;
 struct MoeBuffers;
 class MoePlan;
@@ -270,6 +309,9 @@ struct BlockMoeWeights final {
   ExpertChunks chunks = {};
   // A biased selection's bias (MoeShape::selectionBias), F32 [experts].
   metal::MetalBuffer selectionBias = {};
+  // The experts of a streamed block that banks hold, which the slot table tags (ExpertBanks); none for a block of
+  // no bank.
+  std::shared_ptr<const ExpertBanks> banks = {};
 };
 
 // The one chunk of a block whose routed segments hold all its `slots`
