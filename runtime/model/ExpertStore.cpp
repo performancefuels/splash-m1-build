@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <iomanip>
@@ -559,6 +561,11 @@ struct ExpertStore::Impl {
   std::vector<std::span<const MoeTileDescriptor>> partTiles;
   // The load that last routed each expert of the block being loaded.
   std::vector<uint64_t> routedIn;
+  // SPLASH_EXPERT_ROUTES names a file the store's end writes (writeRouteCounts): per use, how many loads routed each
+  // expert of each block, and how many of them found it not resident, block-major. Empty unless it is set.
+  std::string routeCountsPath;
+  std::array<std::vector<uint32_t>, 2> routeCounts, missCounts;
+  void writeRouteCounts() const;
   std::string failure;
   ExpertStoreStats counters;
   // The staging and tables (fixedBytes), which counters' bytes count.
@@ -608,11 +615,15 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
       if (expert >= shape.experts || routedIn[expert] == serial) continue;
       routedIn[expert] = serial;
       ++use.routed;
+      const size_t counted = uint64_t{index} * shape.experts + expert;
+      const size_t counts = routeCountsPath.empty() ? 2 : static_cast<size_t>(&use - counters.uses);
+      if (counts < 2) ++routeCounts[counts][counted];
       if (const uint32_t slot = block.slot[expert]; slot != kNoSlot) {
         size.recycling.touch(slot, serial, chunk);
         loadTable[expert] = slot;
         continue;
       }
+      if (counts < 2) ++missCounts[counts][counted];
       pending.push_back({expert, kNoSlot});
     }
   // Consecutive experts read together (stage).
@@ -1379,6 +1390,11 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   std::memset(impl.grid.contents(), 0, 4 * sizeof(uint32_t));
   impl.routedIn.assign(shape.experts, 0);
   impl.waiting.assign(shape.experts, 0);
+  if (const char *path = std::getenv("SPLASH_EXPERT_ROUTES"); path && *path) {
+    impl.routeCountsPath = path;
+    for (std::array<std::vector<uint32_t>, 2> *counts : {&impl.routeCounts, &impl.missCounts})
+      for (std::vector<uint32_t> &use : *counts) use.assign(impl.blocks.size() * shape.experts, 0);
+  }
   impl.fixedBytes = fixed;
   impl.counters.capBytes += fixed;
   impl.counters.floorBytes += fixed;
@@ -1392,7 +1408,24 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   impl.publish();
 }
 
-ExpertStore::~ExpertStore() = default;
+// The counts' file: "SXRC", version 1, the blocks and a block's experts (uint32 each), then per use its loads
+// (uint64) and the blocks' routed and missed counts (uint32 each), little-endian.
+void ExpertStore::Impl::writeRouteCounts() const {
+  std::FILE *file = std::fopen(routeCountsPath.c_str(), "wb");
+  if (!file) return;
+  const uint32_t header[4] = {0x43525853u, 1, static_cast<uint32_t>(blocks.size()), shape.experts};
+  std::fwrite(header, sizeof header, 1, file);
+  for (size_t use = 0; use < 2; ++use) {
+    std::fwrite(&counters.uses[use].loads, sizeof(uint64_t), 1, file);
+    std::fwrite(routeCounts[use].data(), sizeof(uint32_t), routeCounts[use].size(), file);
+    std::fwrite(missCounts[use].data(), sizeof(uint32_t), missCounts[use].size(), file);
+  }
+  std::fclose(file);
+}
+
+ExpertStore::~ExpertStore() {
+  if (!impl_->routeCountsPath.empty()) impl_->writeRouteCounts();
+}
 
 uint32_t ExpertStore::cycleRows() noexcept { return kCycleRows; }
 
