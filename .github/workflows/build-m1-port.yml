@@ -2,7 +2,7 @@ name: Build M1/M2 1.7.7 port
 
 on:
   push:
-    branches: [build/1.7.7-m1.3-hotq4]
+    branches: [build/1.7.7-m1.4-397b]
   workflow_dispatch:
 
 permissions:
@@ -12,7 +12,7 @@ jobs:
   package:
     name: Build and package Splash (${{ matrix.runner }})
     env:
-      RELEASE_VERSION: 1.7.7-m1.3-hotq4
+      RELEASE_VERSION: 1.7.7-m1.4-397b
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     strategy:

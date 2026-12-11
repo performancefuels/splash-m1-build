@@ -124,6 +124,12 @@ FAMILIES = (
         projectors=("BF16", "F32", "F16", "Q8_0"),
         text_fallback=True,
     ),
+    ModelFamily(
+        "Qwen3.5-397B-A17B",
+        "ornith-ai/Ornith-1.5-397B-DFlash",
+        QWEN,
+        QWEN_SAMPLING,
+    ),
 )
 
 

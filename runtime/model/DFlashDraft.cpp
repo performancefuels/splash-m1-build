@@ -54,13 +54,14 @@ ops::Projection subsetRows(const metal::MetalBackend &backend, const ops::Projec
 
 DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
                               uint32_t intermediateSize, float rotaryTheta, std::span<const uint32_t> targetLayers,
-                              DraftAttentionHeads heads) {
+                              DraftAttentionHeads heads, bool mixesRows) {
   constexpr uint32_t most = ExecutionLimits::maximumDraftTargetLayers;
   if (targetLayers.empty() || targetLayers.size() > most ||
       std::ranges::adjacent_find(targetLayers, std::ranges::greater_equal{}) != targetLayers.end())
     throw std::invalid_argument("a DFlash2 draft reads 1 to " + std::to_string(most) +
                                 " target layers, ascending");
   if (!layers) throw std::invalid_argument("a DFlash2 draft has at least one layer");
+  if (layers > 64) throw std::invalid_argument("a DFlash draft has at most 64 layers");
   // Its projections quantize in groups of 64 columns (DraftCheckpoint.cpp).
   if (!intermediateSize || intermediateSize % 64)
     throw std::invalid_argument("a DFlash2 draft's intermediate size is a positive multiple of 64");
@@ -75,7 +76,8 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
     throw std::invalid_argument("a DFlash2 draft's attention has " + std::to_string(heads.query) + " query heads over " +
                                 std::to_string(heads.kv) + " KV heads; the draft kernels are built for " + compiled);
   }
-  DFlashDraftLayout layout{.layers = layers,
+  DFlashDraftLayout layout{.mixesRows = mixesRows,
+                           .layers = layers,
                            .hiddenSize = hiddenSize,
                            .vocabularySize = vocabularySize,
                            .dynamicSize = draft_dynamic_width(hiddenSize),
@@ -190,7 +192,8 @@ const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const 
 
 void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                                const DFlashDraftStep &step) const {
-  selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
+  const ops::DraftCodebooks codebooks{weights_.predecessorCodebook, weights_.successorCodebook};
+  selector_.add(graph, buffers, weights_.layout.mixesRows ? &codebooks : nullptr, step.vocabulary,
                 head(step.vocabulary).outputSize, step.lanes,
                 operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
 }
@@ -289,6 +292,10 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
     const uint32_t current = layer & 1;
     const uint32_t next = current ^ 1;
     const DFlashDraftLayerWeights &weights = weights_.layers[layer];
+    if (!layout.mixesRows) {
+      addResidualLayer(graph, buffers, weights, cacheLengths, layer);
+      continue;
+    }
     const ops::LinearPlan attentionDynamicPlan = linear.plan(weights.attentionDynamic, rows);
     const ops::PreparedInput attentionNormalized = ops::Normalization::addRms(
         graph, buffers.hidden[current], weights.inputNorm, buffers.normalized,
@@ -371,10 +378,56 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   // head to its whole vocabulary: a view of the head holds whole tiles of its
   // rows, QUANT_TILE_ROWS, which need not end at its tokens), and the softcap
   // waits for the selector's edges (addSelection).
+  if (!layout.mixesRows) return;
   linear.add(graph,
              {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
               .prepared = afterHead},
              weights_.selectorProjection, linear.plan(weights_.selectorProjection, rows));
+}
+
+void DFlashDraft::addResidualLayer(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers,
+                                   const DFlashDraftLayerWeights &weights, std::span<const uint32_t> cacheLengths,
+                                   uint32_t layer) const {
+  const DFlashDraftLayout &layout = weights_.layout;
+  const uint32_t lanes = static_cast<uint32_t>(cacheLengths.size());
+  const uint32_t rows = lanes * ExecutionLimits::draftQueryRows;
+  const auto attentionPlan = operators_.draftAttention(layout.attentionShape(layout.causal(layer)), lanes);
+  const ops::Linear &linear = operators_.draftLinear();
+  const ops::LinearScratch &scratch = buffers.linearScratch;
+  const metal::MetalBuffer &hidden = buffers.hidden[layer & 1];
+  const ops::LinearPlan qkvPlan = linear.plan(weights.qkvProjection, rows);
+  const ops::PreparedInput attentionNormalized = ops::Normalization::addRms(
+      graph, hidden, weights.inputNorm, buffers.normalized, layout.hiddenSize, rows, scratch, qkvPlan.input());
+  linear.add(graph,
+             {.input = buffers.normalized, .output = buffers.proposalQkv, .scratch = scratch,
+              .prepared = attentionNormalized},
+             weights.qkvProjection, qkvPlan);
+  ops::DraftAttention::addPrepare(
+      graph,
+      {buffers.proposalQkv, buffers.attention, weights.queryNorm, weights.keyNorm, buffers.ropeCos, buffers.ropeSin,
+       buffers.queryKeys, buffers.queryValues},
+      attentionPlan);
+  ops::DraftAttention::addDecode(
+      graph,
+      {buffers.attention, buffers.persistentKeys[layer], buffers.persistentValues[layer], buffers.queryKeys,
+       buffers.queryValues},
+      cacheLengths, attentionPlan);
+  linear.add(graph,
+             {.input = buffers.attention, .output = buffers.residual, .residual = hidden, .scratch = scratch},
+             weights.outputProjection, linear.plan(weights.outputProjection, rows, ops::LinearEpilogue::Residual));
+  const ops::LinearPlan gateUpPlan =
+      linear.plan(weights.upProjection, rows, ops::LinearEpilogue::GateUp, &weights.gateProjection);
+  const ops::PreparedInput mlpNormalized = ops::Normalization::addRms(
+      graph, buffers.residual, weights.postAttentionNorm, buffers.normalized, layout.hiddenSize, rows, scratch,
+      gateUpPlan.input());
+  linear.add(graph,
+             {.input = buffers.normalized, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
+              .scratch = scratch, .prepared = mlpNormalized},
+             weights.upProjection, gateUpPlan, &weights.gateProjection);
+  linear.add(graph,
+             {.input = buffers.intermediate, .output = buffers.hidden[(layer & 1) ^ 1], .residual = buffers.residual,
+              .scratch = scratch},
+             weights.downProjection, linear.plan(weights.downProjection, rows, ops::LinearEpilogue::Residual));
 }
 
 void DFlashDraft::addMaskRows(metal::CommandGraph &graph, metal::MetalBuffer rows, uint32_t lanes) const {
@@ -453,11 +506,10 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
     WeightFile file = files.layer(layerIndex);
     DFlashDraftLayerWeights layer;
     layer.inputNorm = readNorm(file, layout.hiddenSize, false, "input-norm");
-    layer.attentionConvolution =
-        file.section(convolutionBytes, "attention-convolution");
-    layer.attentionDynamic = readBlockProjection(
-        file, layout.dynamicSize, layout.hiddenSize,
-        "attention-dynamic");
+    if (layout.mixesRows) {
+      layer.attentionConvolution = file.section(convolutionBytes, "attention-convolution");
+      layer.attentionDynamic = readBlockProjection(file, layout.dynamicSize, layout.hiddenSize, "attention-dynamic");
+    }
     layer.qkvProjection = readBlockProjection(
         file, layout.qkvSize, layout.hiddenSize, "qkv");
     layer.queryNorm = file.section(headNormBytes, "query-norm");
@@ -467,9 +519,10 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
         "attention-output");
     layer.postAttentionNorm =
         readNorm(file, layout.hiddenSize, false, "post-attention-norm");
-    layer.mlpConvolution = file.section(convolutionBytes, "mlp-convolution");
-    layer.mlpDynamic = readBlockProjection(
-        file, layout.dynamicSize, layout.hiddenSize, "mlp-dynamic");
+    if (layout.mixesRows) {
+      layer.mlpConvolution = file.section(convolutionBytes, "mlp-convolution");
+      layer.mlpDynamic = readBlockProjection(file, layout.dynamicSize, layout.hiddenSize, "mlp-dynamic");
+    }
     layer.gateProjection = readBlockProjection(
         file, layout.intermediateSize, layout.hiddenSize, "mlp-gate");
     layer.upProjection = readBlockProjection(
@@ -488,17 +541,14 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
         "context-projection");
     result.hiddenNorm = readNorm(file, layout.hiddenSize, false, "hidden-norm");
     result.finalNorm = readNorm(file, layout.hiddenSize, false, "final-norm");
-    result.selectorProjection = readBlockProjection(
-        file, layout.selectorRank, layout.hiddenSize, "selector");
-    const uint64_t codebookBytes = checkedMultiply<WeightStoreError>(
-        checkedMultiply<WeightStoreError>(layout.vocabularySize,
-                                          layout.selectorRank,
-                                          "draft codebook elements"),
-        kBFloat16Bytes, "draft codebook bytes");
-    result.predecessorCodebook =
-        file.section(codebookBytes, "predecessor-codebook");
-    result.successorCodebook =
-        file.section(codebookBytes, "successor-codebook");
+    if (layout.mixesRows) {
+      result.selectorProjection = readBlockProjection(file, layout.selectorRank, layout.hiddenSize, "selector");
+      const uint64_t codebookBytes = checkedMultiply<WeightStoreError>(
+          checkedMultiply<WeightStoreError>(layout.vocabularySize, layout.selectorRank, "draft codebook elements"),
+          kBFloat16Bytes, "draft codebook bytes");
+      result.predecessorCodebook = file.section(codebookBytes, "predecessor-codebook");
+      result.successorCodebook = file.section(codebookBytes, "successor-codebook");
+    }
     if (files.hasMaskEmbedding())
       result.maskEmbedding = file.section(uint64_t{layout.hiddenSize} * kBFloat16Bytes, "mask-embedding");
     file.finish();

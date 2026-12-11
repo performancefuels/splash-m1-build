@@ -76,6 +76,7 @@ private:
 // its layers, intermediate size, rotary base and the target layers it reads
 // are its own, and its hidden size and vocabulary its target's.
 struct DFlashDraftLayout final {
+  bool mixesRows = true;
   uint32_t layers = 0;
   uint32_t hiddenSize = 0;
   uint32_t vocabularySize = 0;
@@ -98,7 +99,9 @@ struct DFlashDraftLayout final {
   // row.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
   uint32_t targetLayerCount = 0;
+  uint64_t causalLayers = 0;
 
+  [[nodiscard]] constexpr bool causal(uint32_t layer) const noexcept { return (causalLayers >> layer) & 1u; }
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
     return {layers, kvHeads, attentionHeadDimension, hiddenSize};
   }
@@ -107,10 +110,13 @@ struct DFlashDraftLayout final {
   }
   // A row of the target rows it reads: one of hiddenSize values per layer.
   [[nodiscard]] constexpr uint32_t targetHiddenSize() const noexcept { return hiddenSize * targetLayerCount; }
-  [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape() const noexcept {
+  [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape(bool causal) const noexcept {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,
             attentionSize / attentionHeadDimension, kvHeads,
-            attentionHeadDimension, causalAttention};
+            attentionHeadDimension, causal};
+  }
+  [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape() const noexcept {
+    return attentionShape(causalAttention);
   }
   // The key and value columns of the fused QKV projection, all the context
   // writers read.
@@ -139,7 +145,7 @@ struct DraftAttentionHeads final {
 [[nodiscard]] DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
                                             uint32_t intermediateSize, float rotaryTheta,
                                             std::span<const uint32_t> targetLayers,
-                                            DraftAttentionHeads heads = {});
+                                            DraftAttentionHeads heads = {}, bool mixesRows = true);
 
 struct DFlashDecodeBuffers final {
   ops::LinearScratch linearScratch{};
@@ -348,6 +354,9 @@ public:
                         const ops::StepRows &step) const;
 
 private:
+  void addResidualLayer(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers,
+                        const DFlashDraftLayerWeights &weights, std::span<const uint32_t> cacheLengths,
+                        uint32_t layer) const;
   // Each layer's context keys and values of the `rows` context rows in the
   // buffers' hidden rows, written to the spans' rings.
   void addContextKv(metal::CommandGraph &graph, const DFlashPrefillBuffers &buffers,

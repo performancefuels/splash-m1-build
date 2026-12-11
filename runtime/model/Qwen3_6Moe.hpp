@@ -85,6 +85,36 @@ inline constexpr Qwen3_6MoeLayout kQwen3_5_122BLayout{
                       .expertIntermediateSize = 1024},
                      "Qwen3.5-122B-A10B"}};
 
+// Qwen3.5-397B-A17B and its fine-tunes, such as Ornith-1.5-397B.
+inline constexpr Qwen3_6MoeLayout kQwen3_5_397BLayout{
+    QwenHybridLayout{{.nativeContextTokens = 262'144,
+                      .yarnContextTokens = 1'010'000,
+                      .layers = 60,
+                      .hiddenSize = 4096,
+                      .vocabularySize = 248320,
+                      .packedGdnWidth = 20736,
+                      .packedFullWidth = 17408,
+                      .convolutionDimension = 12288,
+                      .gdnKeyHeads = 16,
+                      .gdnValueHeads = 64,
+                      .gdnHeadDimension = 128,
+                      .attentionWidth = 8192,
+                      .attentionQueryHeads = 32,
+                      .attentionKvHeads = 2,
+                      .attentionHeadDimension = 256,
+                      .attentionNormMean = 1.414F,
+                      .rotaryPairs = SPLASH_TARGET_ROPE_PAIRS,
+                      .rotaryTheta = 10'000'000.0F,
+                      .fullAttentionPeriod = 4,
+                      .maskToken = 248077,
+                      .stopTokens = {248044, 248046},
+                      .draftVocabulary = kQwenDraftVocabulary,
+                      .ffnKind = QwenFfnKind::SparseMoe,
+                      .experts = 512,
+                      .expertsPerToken = 10,
+                      .expertIntermediateSize = 1024},
+                     "Qwen3.5-397B-A17B"}};
+
 struct Qwen3_6MoeLayerWeights final {
   ops::NormWeights inputNorm;
   QwenMixerWeights mixer;

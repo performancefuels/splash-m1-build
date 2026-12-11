@@ -195,9 +195,10 @@ struct SelectorBatchParams {
   uint32_t leading;
   uint32_t trailing;
   uint32_t shards;
+  uint32_t unary_only;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 28 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 32 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
 // The most tokens a host chain proposes: a verify block's rows after its

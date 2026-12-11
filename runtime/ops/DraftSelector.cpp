@@ -55,7 +55,7 @@ uint32_t DraftSelector::shards(uint32_t lanes, uint32_t cores, uint32_t threadgr
 }
 
 void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
-                        const DraftCodebooks &codebooks, DraftVocabulary vocabulary, uint32_t stride,
+                        const DraftCodebooks *codebooks, DraftVocabulary vocabulary, uint32_t stride,
                         std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap) const {
   if (lanes.empty() || lanes.size() > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("invalid draft selector batch");
@@ -114,9 +114,12 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   requireBytes(buffers.partialValues, workspace.partialValuesBytes, "draft selector partial value");
   requireBytes(buffers.candidates, workspace.candidatesBytes, "draft candidate");
   requireBytes(buffers.unary, workspace.unaryBytes, "draft candidate score");
-  requireBytes(buffers.selectorHidden, queryRows * SPLASH_DRAFT_SELECTOR_RANK * 2, "draft selector hidden");
-  requireBytes(codebooks.predecessor, codebook, "draft predecessor codebook");
-  requireBytes(codebooks.successor, codebook, "draft successor codebook");
+  params.unary_only = codebooks ? 0u : 1u;
+  if (codebooks) {
+    requireBytes(buffers.selectorHidden, queryRows * SPLASH_DRAFT_SELECTOR_RANK * 2, "draft selector hidden");
+    requireBytes(codebooks->predecessor, codebook, "draft predecessor codebook");
+    requireBytes(codebooks->successor, codebook, "draft successor codebook");
+  }
   requireBytes(buffers.chainTokens, uint64_t{count} * SPLASH_TREE_CHAIN_TOKENS * sizeof(uint32_t),
                "draft tree chain token");
   requireBytes(buffers.chainRates,
@@ -134,8 +137,8 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
             params, {uint64_t{count} * kPositions * shards, 1, 1});
   graph.add("draft_select_edges",
             {buffers.partialIds, buffers.partialValues, buffers.candidates,
-             buffers.unary, buffers.selectorHidden, codebooks.predecessor,
-             codebooks.successor},
+             buffers.unary, codebooks ? buffers.selectorHidden : buffers.unary,
+             codebooks ? codebooks->predecessor : buffers.unary, codebooks ? codebooks->successor : buffers.unary},
             params, {uint64_t{count} * kPositions, 1, 1},
             {kEdgeThreads, 1, 1});
   // A group's threads take the lattice's rows, one a position and

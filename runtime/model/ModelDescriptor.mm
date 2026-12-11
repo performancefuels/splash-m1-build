@@ -262,6 +262,7 @@ std::string_view sourceName(TargetSource source) {
 // the family's, its fine-tune of the family's architecture.
 constexpr std::pair<std::string_view, std::string_view> kListedModels[]{
     {"Qwen3.5-122B-A10B", "Ornith-1.5-122B"},
+    {"Qwen3.5-397B-A17B", "Ornith-1.5-397B"},
 };
 
 // Whether a text config of model type `type` is of `layout`'s architecture:
@@ -734,26 +735,47 @@ void requireQuantization(NSDictionary *config) {
 // as Inkling-2-Mini-DFlash2's release leaves three of them to its serving
 // adapter: a config without one takes its target's, and one that states
 // another is refused.
+uint64_t draftCausalLayers(NSDictionary *draft, uint32_t layers) {
+  if (stated(draft, @"is_causal"))
+    return requireBoolean(draft, @"is_causal", "draft config is_causal") ? (~uint64_t{0} >> (64 - layers)) : 0;
+  if (!stated(draft, @"layer_types")) return 0;
+  NSArray *types = requireArray(draft, @"layer_types", "draft config layer_types");
+  if (types.count != layers)
+    throw std::invalid_argument("draft config layer_types count mismatch");
+  uint64_t causal = 0;
+  for (NSUInteger layer = 0; layer < layers; ++layer) {
+    id item = types[layer];
+    if (![item isKindOfClass:[NSString class]])
+      throw std::invalid_argument("draft config layer_types entry must be a string");
+    const std::string type = static_cast<NSString *>(item).UTF8String;
+    if (type != "sliding_attention" && type != "full_attention")
+      throw std::invalid_argument("draft config layer_types must be sliding_attention or full_attention");
+    if (type == "sliding_attention") causal |= uint64_t{1} << layer;
+  }
+  return causal;
+}
+
 DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target) {
   NSArray *architectures =
       requireArray(draft, @"architectures", "draft architectures");
-  if (architectures.count != 1 ||
-      ![architectures[0] isEqual:@"DFlash2DraftModel"])
+  const bool dflash2 = architectures.count == 1 && [architectures[0] isEqual:@"DFlash2DraftModel"];
+  if (!dflash2 && !(architectures.count == 1 && [architectures[0] isEqual:@"DFlashDraftModel"]))
     throw std::invalid_argument("draft is not a DFlash2 model");
   requireNumbers(draft, "checkpoint", "draft config",
                  {{"hidden_size", target.hiddenSize},
                   {"vocab_size", target.vocabularySize},
                   {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
-                  {"sliding_window", ExecutionLimits::draftContextTokens},
                   {"rms_norm_eps", SPLASH_RMS_EPSILON}});
-  // Its attention heads, a pair the kernels are built for (draftLayout
-  // refuses another), and whether its block rows attend causally
-  // (is_causal): RadixArk's Qwen4-35B-A3B draft's do, the incoai drafts'
-  // see the whole block.
+  if (dflash2) {
+    requireNumbers(draft, "checkpoint", "draft config", {{"sliding_window", ExecutionLimits::draftContextTokens}});
+  } else if (requireWhole(draft[@"sliding_window"], "draft config sliding_window") <
+             ExecutionLimits::draftContextTokens) {
+    throw std::invalid_argument("draft config sliding_window is less than the draft context window");
+  }
   const DraftAttentionHeads heads{
       .query = requireWhole(draft[@"num_attention_heads"], "draft config num_attention_heads"),
       .kv = requireWhole(draft[@"num_key_value_heads"], "draft config num_key_value_heads"),
-      .causal = requireBoolean(draft, @"is_causal", "draft config is_causal")};
+      .causal = dflash2 ? requireBoolean(draft, @"is_causal", "draft config is_causal") : false};
   requireBooleans(draft, "draft config",
                   {{"attention_bias", false},
                    {"tie_word_embeddings", false}});
@@ -808,12 +830,13 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
     if (stated(flash, key))
       throw std::invalid_argument("draft config dflash_config " + std::string(key.UTF8String) +
                                   " is unsupported: the draft kernels run none");
-  requireNumbers(flash, "checkpoint", "draft config dflash_config",
-                 {{"conv_group_size", SPLASH_DRAFT_CONVOLUTION_GROUP},
-                  {"conv_kernel_size", SPLASH_DRAFT_CONVOLUTION_TAPS},
-                  {"selector_rank", SPLASH_DRAFT_SELECTOR_RANK},
-                  {"selector_top_k", SPLASH_DRAFT_CANDIDATES},
-                  {"mask_token_id", target.maskToken}});
+  requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"mask_token_id", target.maskToken}});
+  if (dflash2)
+    requireNumbers(flash, "checkpoint", "draft config dflash_config",
+                   {{"conv_group_size", SPLASH_DRAFT_CONVOLUTION_GROUP},
+                    {"conv_kernel_size", SPLASH_DRAFT_CONVOLUTION_TAPS},
+                    {"selector_rank", SPLASH_DRAFT_SELECTOR_RANK},
+                    {"selector_top_k", SPLASH_DRAFT_CANDIDATES}});
   // Scales the draft kernels do not take, 1 where a config states them: its
   // logits' multiplier before any softcap (output_multiplier) and its token
   // rows' scale (input_embedding_scale).
@@ -876,17 +899,18 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   const bool finalNorm = !targetLayers.empty() && targetLayers.back() == target.layers;
   if (stated(flash, @"capture_final_norm"))
     requireBooleans(flash, "draft config dflash_config", {{"capture_final_norm", finalNorm}});
-  const DFlashDraftLayout layout =
+  DFlashDraftLayout layout =
       draftLayout(target.hiddenSize, target.vocabularySize,
                   requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers"),
                   requireWhole(draft[@"intermediate_size"], "draft config intermediate_size"),
                   requireNumber(rope[@"rope_theta"], "draft config rope_parameters rope_theta").floatValue,
-                  targetLayers, heads);
-  // Every layer slides (layer_types), as the draft kernels attend each
-  // layer's window (sliding_window) alone: a full layer read as sliding
-  // drafts from keys it was not trained on, and decodes slower.
-  requireLayerTypes(requireArray(draft, @"layer_types", "draft config layer_types"), layout.layers,
-                    [](uint32_t) { return @"sliding_attention"; }, "checkpoint", "draft config layer_types");
+                  targetLayers, heads, dflash2);
+  if (dflash2) {
+    requireLayerTypes(requireArray(draft, @"layer_types", "draft config layer_types"), layout.layers,
+                      [](uint32_t) { return @"sliding_attention"; }, "checkpoint", "draft config layer_types");
+  } else {
+    layout.causalLayers = draftCausalLayers(draft, layout.layers);
+  }
   return layout;
 }
 

@@ -47,6 +47,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::flintDraft();
   if (family == model::Inkling2LoopLayout{}.family)
     return test::inkling2Draft();
+  if (family == model::kQwen3_5_397BLayout.family)
+    return test::qwen3_5_397BDraft();
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 

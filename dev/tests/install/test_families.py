@@ -38,6 +38,14 @@ UNUSABLE = {
         "--ane-ffn-minimum-rows",
         "--recalibrate-ane",
     },
+    "Qwen3.5-397B-A17B": {
+        "--ple-memory",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--ane-ffn-share",
+        "--ane-ffn-minimum-rows",
+        "--recalibrate-ane",
+    },
     "Qwen3.8-Flash-Next": {
         "--disable-ane",
         "--ane-ffn-share",

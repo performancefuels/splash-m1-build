@@ -36,6 +36,14 @@ namespace splash::test {
   constexpr std::array<uint32_t, 8> targetLayers{1, 7, 14, 20, 26, 32, 39, 45};
   return model::draftLayout(target.hiddenSize, target.vocabularySize, 6, 9216, 10'000'000.0F, targetLayers);
 }
+[[nodiscard]] inline model::DFlashDraftLayout qwen3_5_397BDraft() {
+  constexpr model::Qwen3_6MoeLayout target = model::kQwen3_5_397BLayout;
+  constexpr std::array<uint32_t, 8> targetLayers{1, 9, 17, 25, 33, 41, 49, 57};
+  model::DFlashDraftLayout layout =
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 6, 12288, 10'000'000.0F, targetLayers, {}, false);
+  layout.causalLayers = 0x1Fu;
+  return layout;
+}
 [[nodiscard]] inline model::DFlashDraftLayout flashNextDraft() {
   constexpr model::Qwen4ExpLayout target;
   constexpr std::array<uint32_t, 4> targetLayers{3, 17, 31, 47};

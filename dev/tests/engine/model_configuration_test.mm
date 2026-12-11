@@ -231,8 +231,8 @@ void testFamilies(const std::filesystem::path &fixtures) {
   // One that differs from every family in the first size, the hidden size,
   // matches none further than the first family of its model type, and is
   // refused as it differs from that one.
-  refuses(moe.with(&SourceModel::config, R"("hidden_size": 2048)", R"("hidden_size": 4096)"),
-          "no supported model has this architecture (text config hidden_size: safetensors 4096, "
+  refuses(moe.with(&SourceModel::config, R"("hidden_size": 2048)", R"("hidden_size": 8192)"),
+          "no supported model has this architecture (text config hidden_size: safetensors 8192, "
           "Qwen3.6-35B-A3B 2048)" +
               std::string(supported),
           "a config of no family's hidden size was accepted");
