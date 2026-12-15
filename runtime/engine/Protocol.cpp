@@ -335,10 +335,9 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
     return invalid(IssueCode::LimitExceeded,
                    "image span count exceeds its limit");
   }
-  if (auto error = imageSpansValidationError(request.imageSpans, request.promptTokens.size(),
-                                             request.imagePixels.size(), limits.imagePatchPixels)) {
+  if (auto error = imageSpansValidationError(request.imageSpans, request.promptTokens.size(), request.imagePixels.size(),
+                                             limits.imagePatchPixels, limits.visionTower))
     return invalid(IssueCode::InvalidCount, std::string(*error));
-  }
   if (request.generationPromptTokens >= request.promptTokens.size()) {
     return invalid(IssueCode::InvalidCount,
                    "generation prompt must leave a prompt token");

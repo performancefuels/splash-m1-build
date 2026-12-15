@@ -2493,10 +2493,10 @@ void checkDeepSeek(const std::filesystem::path &directory) {
       ++groups;
     }
     check(groups == d.outputGroups && ordered, "planner plans " + at + "output groups as projections of their own");
-    for (const std::string name : {"hc_attn_fn.weight", "hc_ffn_base.weight", "attn_sinks.weight", "exp_probs_b.bias"})
+    for (const std::string name :
+         {"hc_attn_fn.weight", "hc_ffn_base.weight", "attn_sinks.weight", "exp_probs_b.bias", "exp_probs_b_vl.bias"})
       check(asStored(copyOf(image, p + name), tensorNamed(tensors, p + name).data),
             "planner copies the F32 tensor as stored: " + p + name);
-    check(!copyOf(image, p + "exp_probs_b_vl.bias"), "planner leaves " + at + "image router's bias out");
   }
   // The Engram's tables stream from the GGUF (DeepSeek41.cpp), past every
   // image.

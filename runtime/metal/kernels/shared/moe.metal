@@ -46,13 +46,14 @@ inline float moe_route_scale(constant MoeRouteParams &params) { return params.ro
 inline float moe_route_scale(constant MoeBiasedRouteParams &params) { return params.scale; }
 // Row `group`'s selection of Slots expert slots, one per thread, biased with
 // MoeBiasedRouteParams (Params) or SqrtSoftplusNormalized with selection_bias.
-template <uint Slots, MoeRouter Router, uint Shared, bool SharedGate, class Params>
+template <uint Slots, MoeRouter Router, uint Shared, bool SharedGate, class Params, bool VlMask = false>
 __attribute__((always_inline)) inline void
 moe_route_selection(device const float *scores, device const float *bias, device bfloat *input,
                     device const float *shared_gate, device uint *selected, device float *routing_weights,
                     constant Params &params, uint group, uint thread_index, uint simd_lane, uint simd_group,
                     threadgroup float *row_scores, threadgroup float *ordered, threadgroup float *scalar_partials,
-                    threadgroup float *row_weights) {
+                    threadgroup float *row_weights, device const float *vl_bias = nullptr,
+                    device const uchar *row_is_image = nullptr) {
   constexpr bool Biased = is_same<Params, MoeBiasedRouteParams>::value;
   constexpr uint Simdgroups = Slots / 32;
   constexpr uint ExpertsPerLane = Slots / 32;
@@ -72,7 +73,8 @@ moe_route_selection(device const float *scores, device const float *bias, device
       // Rank by the biased weight; keep the weight.
       const float weight = sqrt(moe_softplus(score));
       row_weights[thread_index] = weight;
-      score = weight + bias[thread_index];
+      const float active_bias = (VlMask && row_is_image[row] != 0) ? vl_bias[thread_index] : bias[thread_index];
+      score = weight + active_bias;
     }
     row_scores[thread_index] = score;
   } else {
@@ -265,6 +267,34 @@ MOE_ROUTE_SELECT_BIASED_ENTRY(moe_route_select_f32_sqrtsoftplus_s1, SPLASH_MOE_E
                               MoeRouter::SqrtSoftplusNormalized, 1)
 MOE_ROUTE_SELECT_BIASED_ENTRY(moe_route_select_f32_e512_sqrtsoftplus_s1, SPLASH_MOE_WIDE_EXPERT_SLOTS,
                               MoeRouter::SqrtSoftplusNormalized, 1)
+#define MOE_ROUTE_SELECT_VL_ENTRY(Name, Slots, Router, Shared)                 \
+  kernel void Name(                                                            \
+      device const float *scores [[buffer(0)]],                                \
+      device const float *selection_bias [[buffer(1)]],                        \
+      device const float *selection_bias_vl [[buffer(2)]],                     \
+      device const uchar *row_is_image [[buffer(3)]],                          \
+      device uint *selected [[buffer(4)]],                                     \
+      device float *routing_weights [[buffer(5)]],                             \
+      constant MoeRouteParams &params [[buffer(6)]],                           \
+      uint group [[threadgroup_position_in_grid]],                             \
+      uint thread_index [[thread_index_in_threadgroup]],                       \
+      uint simd_lane [[thread_index_in_simdgroup]],                            \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
+    threadgroup float row_scores[Slots];                                       \
+    threadgroup float ordered[Slots];                                          \
+    threadgroup float scalar_partials[Slots / 32];                             \
+    threadgroup float row_weights[Slots];                                      \
+    moe_route_selection<Slots, Router, Shared, false, MoeRouteParams, true>(   \
+        scores, selection_bias, nullptr, nullptr, selected, routing_weights,   \
+        params, group, thread_index, simd_lane, simd_group, row_scores,        \
+        ordered, scalar_partials, row_weights, selection_bias_vl,              \
+        row_is_image);                                                         \
+  }
+MOE_ROUTE_SELECT_VL_ENTRY(moe_route_select_f32_sqrtsoftplus_s1_vl, SPLASH_MOE_EXPERT_SLOTS,
+                          MoeRouter::SqrtSoftplusNormalized, 1)
+MOE_ROUTE_SELECT_VL_ENTRY(moe_route_select_f32_e512_sqrtsoftplus_s1_vl, SPLASH_MOE_WIDE_EXPERT_SLOTS,
+                          MoeRouter::SqrtSoftplusNormalized, 1)
+#undef MOE_ROUTE_SELECT_VL_ENTRY
 #undef MOE_ROUTE_SELECT_BIASED_ENTRY
 #undef MOE_ROUTE_SELECT_UNGATED_ENTRY
 #undef MOE_ROUTE_SELECT_ENTRY

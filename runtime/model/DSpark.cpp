@@ -97,7 +97,7 @@ DSparkWeights loadDSparkWeights(metal::MetalBackend &backend, WeightImages &imag
   result.expertSlots = experts.resident;
   for (uint32_t index = 0; index < layers.layers; ++index) {
     WeightFile file = loader.layer(index);
-    result.layers.push_back(readDeepSeek41Layer(file, format, layers, experts, index));
+    result.layers.push_back(readDeepSeek41Layer(file, format, layers, experts, index, false));
     file.finish();
     result.files.push_back(file.record());
   }

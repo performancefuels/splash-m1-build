@@ -17,7 +17,7 @@ namespace splash::ops {
 // frames whose merger has a LayerNorm of its own; and Inkling 2's
 // (ops::InklingVision), a ViT with a class token and LayerScale over
 // 20-pixel patches of one frame, merged into a projector without biases.
-enum class VisionTower : uint8_t { Qwen, Inkling };
+enum class VisionTower : uint8_t { Qwen, Inkling, DeepSeek41 };
 
 // A vision tower's geometry. The defaults are Qwen3.5's 27 blocks;
 // outputHiddenSize, the width of the text model its merger projects into, is
@@ -62,10 +62,30 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
                                                    .patchSize = 20,
                                                    .spatialMerge = 2};
 
+// DeepSeek-V4.1-Flash's tower (clip.projector_type deepseek41v): 32 blocks of
+// width 1024, 16 heads of 64, a SwiGLU MLP of 2816, 14-pixel RGB patches
+// (588 values, padded to 640), 2D half-split RoPE, and a 3x3 aligner into a
+// 2-layer GELU-erf MLP outputting into hiddenSize (5120).
+inline constexpr VisionLayout kDeepSeek41VisionLayout{.tower = VisionTower::DeepSeek41,
+                                                       .depth = 32,
+                                                       .hiddenSize = 1024,
+                                                       .patchDimension = 588,
+                                                       .paddedPatchDimension = 640,
+                                                       .intermediateSize = 2816,
+                                                       .paddedIntermediateSize = 2816,
+                                                       .mergedHiddenSize = 9216,
+                                                       .heads = 16,
+                                                       .headDimension = 64,
+                                                       .positionGridSide = 0,
+                                                       .patchSize = 14,
+                                                       .spatialMerge = 3};
+
 // The layout of `tower` whose merger projects into a text model of
 // `outputHiddenSize`.
 [[nodiscard]] constexpr VisionLayout visionLayout(VisionTower tower, uint32_t outputHiddenSize) noexcept {
-  VisionLayout layout = tower == VisionTower::Inkling ? kInklingVisionLayout : VisionLayout{};
+  VisionLayout layout = tower == VisionTower::Inkling     ? kInklingVisionLayout
+                        : tower == VisionTower::DeepSeek41 ? kDeepSeek41VisionLayout
+                                                           : VisionLayout{};
   layout.outputHiddenSize = outputHiddenSize;
   return layout;
 }
@@ -98,6 +118,7 @@ struct VisionWeights final {
   DenseWeights mergerUpProjection;
   DenseWeights mergerDownProjection;
   metal::MetalBuffer classToken{};
+  metal::MetalBuffer sentinelTokens{};
   LayerNormWeights inputNorm{};
 };
 
@@ -122,15 +143,28 @@ struct ImageGrid final {
   uint32_t contentHeight = 0;
   uint32_t contentWidth = 0;
 
-  [[nodiscard]] bool valid() const noexcept {
+  [[nodiscard]] bool validFor(VisionTower tower) const noexcept {
+    if (tower == VisionTower::DeepSeek41) return height >= 1 && width >= 1;
     return height >= 2 && width >= 2 && height % 2 == 0 && width % 2 == 0;
   }
+  [[nodiscard]] bool valid() const noexcept { return validFor(VisionTower::Qwen); }
   // Exact for any sides, so a grid past a patch limit cannot wrap under it.
   [[nodiscard]] uint64_t patches() const noexcept {
     return uint64_t{height} * width;
   }
-  [[nodiscard]] uint32_t mergedTokens() const noexcept {
+  // An image span's tokens: its merged patches, and for DeepSeek-V4.1 its
+  // 3x3 merge of the padded grid, each row's newline and the span's start
+  // and end sentinels.
+  [[nodiscard]] uint32_t spanTokens(VisionTower tower) const noexcept {
+    if (tower == VisionTower::DeepSeek41) {
+      const uint32_t llmHeight = (height + 2) / 3;
+      const uint32_t llmWidth = (width + 2) / 3;
+      return llmHeight * (llmWidth + 1) + 2;
+    }
     return (height / 2) * (width / 2);
+  }
+  [[nodiscard]] uint32_t mergedTokens() const noexcept {
+    return spanTokens(VisionTower::Qwen);
   }
   // The bytes of its pixels in patches of `patchPixels` a side.
   [[nodiscard]] uint64_t pixelBytes(uint32_t patchPixels) const noexcept {

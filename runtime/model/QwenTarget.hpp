@@ -280,6 +280,7 @@ struct QwenTargetStateCapture final {
 struct QwenTargetRequest final {
   std::span<const uint32_t> tokens;
   std::function<std::array<uint32_t, 3>(uint64_t)> rotary;
+  std::function<bool(uint64_t)> isImage{};
 };
 
 // A run of a prompt chunk's rows, from chunk row `begin`, whose embedding

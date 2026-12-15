@@ -28,11 +28,18 @@ void Engram::addHash(metal::CommandGraph &graph, metal::MetalBuffer tokens, meta
 }
 
 void Engram::addGate(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer kv,
-                     metal::MetalBuffer weights, uint32_t hidden, float normEpsilon, uint32_t rows) {
+                     metal::MetalBuffer weights, uint32_t hidden, float normEpsilon, uint32_t rows,
+                     metal::MetalBuffer mask) {
   if (!rows || !hidden) throw std::invalid_argument("invalid Engram shape");
   requireBytes(streams, uint64_t{rows} * MHC_STREAMS * hidden * sizeof(float), "Engram streams");
   requireBytes(kv, uint64_t{rows} * (MHC_STREAMS + 1) * hidden * sizeof(uint16_t), "Engram keys and value");
   requireBytes(weights, uint64_t{MHC_STREAMS} * hidden * sizeof(float), "Engram weights");
+  if (mask) {
+    requireBytes(mask, rows, "Engram image mask");
+    graph.add("engram_gate_masked", {std::move(streams), std::move(kv), std::move(weights), std::move(mask)},
+              EngramParams{rows, hidden, normEpsilon, 1e-6f}, {rows, 1, 1}, {ENGRAM_THREADS, 1, 1});
+    return;
+  }
   // engram.py's floor of |dot| under the square root.
   graph.add("engram_gate", {std::move(streams), std::move(kv), std::move(weights)},
             EngramParams{rows, hidden, normEpsilon, 1e-6f}, {rows, 1, 1}, {ENGRAM_THREADS, 1, 1});

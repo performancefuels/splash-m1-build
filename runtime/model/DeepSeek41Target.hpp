@@ -88,7 +88,7 @@ private:
   // A chunk's or a decode step's rows through a layer's Engram and attention
   // (the FFN's mix, routing and experts are addPrefill's and addDecode's).
   void addEngram(metal::CommandGraph &graph, const Scratch &s, const ops::LinearScratch &linear, bool decode,
-                 uint32_t index, uint32_t rows, uint32_t staged) const;
+                 uint32_t index, uint32_t rows, uint32_t staged, bool useMask) const;
   void addAttention(metal::CommandGraph &graph, const Scratch &s, const ops::LinearScratch &linear, bool decode,
                     uint32_t index, std::span<const Rows> sequences, uint32_t rows,
                     const metal::MetalBuffer &normalized, const metal::MetalBuffer &previousMixes,

@@ -49,7 +49,8 @@ ops::Projection qsaProjection(WeightFile &file, uint32_t outputSize, uint32_t in
 } // namespace
 
 DeepSeek41LayerWeights readDeepSeek41Layer(WeightFile &file, const BlockTargetFormat &format,
-                                           const DeepSeek41Layout &layout, const MoeExperts &experts, uint32_t index) {
+                                           const DeepSeek41Layout &layout, const MoeExperts &experts, uint32_t index,
+                                           bool imageSelectionBias) {
   const DeepSeek41Dimensions &d = layout.deepseek;
   const uint32_t hidden = layout.hiddenSize, latent = layout.attentionHeadDimension;
   const auto has = [&](uint64_t layers) { return DeepSeek41Dimensions::has(layers, index); };
@@ -90,6 +91,8 @@ DeepSeek41LayerWeights readDeepSeek41Layer(WeightFile &file, const BlockTargetFo
   layer.ffnMix = readMix(file, layout, "ffn-mix");
   layer.ffnNorm = format.norm(file, hidden, "ffn-norm");
   layer.ffn = readMoeBlock(file, layout, experts, index);
+  if (imageSelectionBias)
+    layer.ffn.imageSelectionBias = file.section(uint64_t{layout.experts} * kFloat32Bytes, "router-bias-vl");
   return layer;
 }
 
@@ -244,7 +247,7 @@ DeepSeek41Weights loadDeepSeek41Weights(metal::MetalBackend &backend, DeepSeek41
   result.layers.reserve(layout.layers);
   for (uint32_t index = 0; index < layout.layers; ++index) {
     WeightFile file = loader.layer(index);
-    result.layers.push_back(readDeepSeek41Layer(file, format, layout, experts, index));
+    result.layers.push_back(readDeepSeek41Layer(file, format, layout, experts, index, true));
     file.finish();
     result.files.push_back(file.record());
   }

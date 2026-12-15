@@ -27,7 +27,7 @@ if __name__ == "__main__" and not __package__:
 
 from server import serve_options
 from server.chat_format import DEEPSEEK, FLINT, INKLING2, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
+from server.images import DEEPSEEK41_IMAGES, INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
 
@@ -139,15 +139,17 @@ FAMILIES = (
         QWEN,
         QWEN_SAMPLING,
     ),
-    # Splash serves its text alone, and an installation decodes without its
-    # DSpark drafter unless --draft-model names one (its 8 GB of weights
-    # beside the target's).
+    # Its vision tower is a deepseek41v BF16/F32 projector beside its GGUFs,
+    # with text fallback when a repo ships none; an installation decodes
+    # without its DSpark drafter unless --draft-model names one.
     ModelFamily(
         "DeepSeek-V4.1-Flash",
         None,
         DEEPSEEK,
         DEEPSEEK_SAMPLING,
-        vision=False,
+        image_format=DEEPSEEK41_IMAGES,
+        projectors=("BF16", "F32"),
+        text_fallback=True,
         dspark=True,
     ),
 )

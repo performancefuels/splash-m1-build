@@ -16,20 +16,20 @@ constant constexpr uint kStreams = MHC_STREAMS;
 constant constexpr uint kThreads = ENGRAM_THREADS;
 constant constexpr uint kSimdgroups = kThreads / 32;
 
-kernel void engram_gate(device float *streams [[buffer(0)]],
-                        device const bfloat *kv [[buffer(1)]],
-                        device const float *weights [[buffer(2)]],
-                        constant EngramParams &p [[buffer(3)]],
-                        uint row [[threadgroup_position_in_grid]],
-                        uint tid [[thread_index_in_threadgroup]],
-                        uint lane [[thread_index_in_simdgroup]],
-                        uint sg [[simdgroup_index_in_threadgroup]]) {
-  // Each stream's sums of h^2, key^2 and h w key.
-  threadgroup float partials[kSimdgroups][3 * kStreams];
-  threadgroup float gates[kStreams];
+// The gate of one row; `partials` (kSimdgroups x 3 kStreams) and `gates`
+// (kStreams) are its kernel's threadgroup memory, which Metal declares in
+// kernels only.
+template <bool Masked>
+inline void engram_gate_impl(device float *streams, device const bfloat *kv, device const float *weights,
+                             device const uchar *mask, constant EngramParams &p, threadgroup float *partials,
+                             threadgroup float *gates, uint row, uint tid, uint lane, uint sg) {
   if (row >= p.rows) return;
+  if constexpr (Masked) {
+    if (mask[row] != 0) return;
+  }
   device float *h = streams + ulong(row) * kStreams * p.hidden;
   device const bfloat *row_kv = kv + ulong(row) * (kStreams + 1) * p.hidden;
+  // Each stream's sums of h^2, key^2 and h w key.
   float sums[3 * kStreams];
   for (uint i = 0; i < 3 * kStreams; ++i) sums[i] = 0.0f;
   for (uint s = 0; s < kStreams; ++s)
@@ -41,13 +41,13 @@ kernel void engram_gate(device float *streams [[buffer(0)]],
     }
   for (uint i = 0; i < 3 * kStreams; ++i) {
     const float sum = simd_sum(sums[i]);
-    if (lane == 0) partials[sg][i] = sum;
+    if (lane == 0) partials[sg * 3 * kStreams + i] = sum;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid < kStreams) {
     float total[3] = {0.0f, 0.0f, 0.0f};
     for (uint g = 0; g < kSimdgroups; ++g)
-      for (uint i = 0; i < 3; ++i) total[i] += partials[g][3 * tid + i];
+      for (uint i = 0; i < 3; ++i) total[i] += partials[g * 3 * kStreams + 3 * tid + i];
     const float width = float(p.hidden);
     const float inverse = precise::divide(1.0f, precise::sqrt(total[0] / width + p.norm_epsilon)) /
                           precise::sqrt(total[1] / width + p.norm_epsilon);
@@ -58,6 +58,25 @@ kernel void engram_gate(device float *streams [[buffer(0)]],
   device const bfloat *value = row_kv + kStreams * p.hidden;
   for (uint s = 0; s < kStreams; ++s)
     for (uint d = tid; d < p.hidden; d += kThreads) h[s * p.hidden + d] += gates[s] * float(value[d]);
+}
+
+kernel void engram_gate(device float *streams [[buffer(0)]], device const bfloat *kv [[buffer(1)]],
+                        device const float *weights [[buffer(2)]], constant EngramParams &p [[buffer(3)]],
+                        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partials[kSimdgroups * 3 * kStreams];
+  threadgroup float gates[kStreams];
+  engram_gate_impl<false>(streams, kv, weights, nullptr, p, partials, gates, row, tid, lane, sg);
+}
+
+kernel void engram_gate_masked(device float *streams [[buffer(0)]], device const bfloat *kv [[buffer(1)]],
+                               device const float *weights [[buffer(2)]], device const uchar *mask [[buffer(3)]],
+                               constant EngramParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partials[kSimdgroups * 3 * kStreams];
+  threadgroup float gates[kStreams];
+  engram_gate_impl<true>(streams, kv, weights, mask, p, partials, gates, row, tid, lane, sg);
 }
 
 // A verify step's rows' Engram rows (EngramHashParams): a thread per row and

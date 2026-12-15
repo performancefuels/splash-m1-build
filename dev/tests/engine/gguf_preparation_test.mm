@@ -999,6 +999,7 @@ void checkDeepSeekTarget(MetalBackend &backend, const std::filesystem::path &dir
     check(layer.attentionMix.fn.sizeBytes() == uint64_t{MHC_MIXES} * MHC_STREAMS * hidden * 4 &&
               layer.ffnMix.base.sizeBytes() == MHC_MIXES * 4 &&
               layer.ffn.selectionBias.sizeBytes() == uint64_t{layout.experts} * 4 &&
+              layer.ffn.imageSelectionBias.sizeBytes() == uint64_t{layout.experts} * 4 &&
               layer.sinks.sizeBytes() == uint64_t{layout.attentionQueryHeads} * 4,
           at + "F32 mixes, sinks and router bias");
   }

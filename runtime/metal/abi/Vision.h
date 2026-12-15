@@ -14,6 +14,8 @@
 // The base of Inkling 2's axial RoPE, transformers' default, which a
 // config states only as rope_parameters.rope_theta.
 #define SPLASH_INKLING_VISION_ROPE_THETA 10000.0
+#define SPLASH_DEEPSEEK41_VISION_NORM_EPSILON 1e-6
+#define SPLASH_DEEPSEEK41_VISION_ROPE_THETA 10000.0
 
 struct VisionGridParams {
   uint32_t grid_height;

@@ -861,6 +861,8 @@ def vision_config(vision):
     kind = projector_type(vision)
     if kind == "inkling2v":
         return inkling_vision_config(vision)
+    if kind == "deepseek41v":
+        return deepseek41_vision_config(vision)
     if kind != "qwen3vl_merger" or vision.require("clip.use_gelu", bool) is not True:
         raise ModelError("unsupported GGUF vision architecture")
     fields = {
@@ -892,6 +894,31 @@ def vision_config(vision):
     return result
 
 
+def deepseek41_vision_config(vision):
+    """DeepSeek-V4.1's vision_config from a deepseek41v projector's header."""
+    if vision.require("clip.use_silu", bool) is not True:
+        raise ModelError("unsupported GGUF vision architecture")
+    fields = {
+        "num_hidden_layers": "block_count",
+        "hidden_size": "embedding_length",
+        "num_attention_heads": "attention.head_count",
+        "intermediate_size": "feed_forward_length",
+        "patch_size": "patch_size",
+        "downsample_ratio": "projector.scale_factor",
+        "min_pixels": "image_min_pixels",
+        "projection_dim": "projection_dim",
+    }
+    result = {
+        name: vision.positive("clip.vision." + key) for name, key in fields.items()
+    }
+    result.update(
+        model_type="deepseek_v41_vision",
+        rope_theta=10000,
+        max_image_tokens=1024,
+    )
+    return result
+
+
 def processor_config(vision):
     """How the projector's tower takes images: its patches (in two temporal
     slices for Qwen's), their merge and the normalization."""
@@ -899,6 +926,9 @@ def processor_config(vision):
     if config.get("model_type") == "inkling2_vision":
         patch, temporal = config["native_patch_size"], {}
         merge = config["adapter_merge_size"]
+    elif config.get("model_type") == "deepseek_v41_vision":
+        patch, temporal = config["patch_size"], {}
+        merge = config["downsample_ratio"]
     else:
         patch, merge = config["patch_size"], config["spatial_merge_size"]
         temporal = {"temporal_patch_size": config["temporal_patch_size"]}

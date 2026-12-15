@@ -202,6 +202,7 @@ public:
     image_.copy(tensorRows(*tensor, 1, tensor->bytes),
                 floatType(tensor->type) ? Conversion::None : Conversion::WidenToFloat32);
   }
+  [[nodiscard]] bool has(const std::string &name) const { return file_.find(name) != nullptr; }
 
   // The rows a projection's image takes of a GGUF tensor: the tensor `name`
   // whole, or, where tensorRows is set, rows [first, first + its rows) of a
@@ -990,7 +991,7 @@ struct DeepSeek41Gguf final {
     expectFloat("rope.scaling.yarn_beta_slow", d.yarnBetaSlow);
   }
 
-  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index, bool includeVlBias = true) {
     const DeepSeek41Dimensions &d = g.deepseek;
     const std::string p = prefix(index);
     const uint64_t latent = g.attentionHeadDimension, streams = uint64_t{MHC_STREAMS} * g.hiddenSize;
@@ -1022,7 +1023,13 @@ struct DeepSeek41Gguf final {
     mixImage(b, p + "hc_ffn", streams);
     b.floatNorm(p + "ffn_norm.weight", g.hiddenSize);
     ffnImage(b, g, p, index);
-    b.notServed(p + "exp_probs_b_vl.bias");
+    // The target's router selects an image row's experts with its vision bias
+    // (exp_probs_b_vl; a checkpoint without one, its text bias); a DSpark
+    // draft's layers read no image rows.
+    if (includeVlBias)
+      b.floatNorm(b.has(p + "exp_probs_b_vl.bias") ? p + "exp_probs_b_vl.bias" : p + "exp_probs_b.bias", g.experts);
+    else
+      b.notServed(p + "exp_probs_b_vl.bias");
   }
 
   static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
@@ -1565,7 +1572,7 @@ std::vector<Image> planDSparkImages(const GgufFile &file, const QwenTargetDimens
   std::vector<Image> images;
   for (uint32_t index = 0; index < g.layers; ++index) {
     Builder layer(file, g, problems, "dspark-layer-" + std::to_string(index) + ".bin", index, 1);
-    DeepSeek41Gguf::layer(layer, g, index);
+    DeepSeek41Gguf::layer(layer, g, index, false);
     images.push_back(layer.finish());
   }
   Builder head(file, g, problems, "dspark-head.bin", g.layers, 2);

@@ -33,13 +33,17 @@ struct EngramHashTables final {
 // out[layer * rowsPerLayer() + (n - 2) * heads + h]: the row head h of the
 // n-gram ending at tokens[position] reads in Engram layer `layer`, for n = 2
 // to ngram. tokens holds the sequence from its start to position at least.
-inline void engramRows(const EngramHashTables &t, std::span<const uint32_t> tokens, uint64_t position,
-                       uint32_t *out) {
+template <class IsImage>
+inline void engramRows(const EngramHashTables &t, std::span<const uint32_t> tokens, uint64_t position, uint32_t *out,
+                       IsImage &&isImage) {
   const uint32_t rows = t.rowsPerLayer();
   for (uint32_t layer = 0; layer < t.layers; ++layer) {
     uint64_t rolling = 0;
+    bool blocked = false;
     for (uint32_t n = 0; n < t.ngram; ++n) {
-      const int64_t id = t.tokenMap[position >= n ? tokens[position - n] : t.padToken];
+      const bool atImage = position >= n && isImage(position - n);
+      blocked = blocked || (position < n) || atImage;
+      const int64_t id = t.tokenMap[blocked ? t.padToken : tokens[position - n]];
       const uint64_t product = uint64_t(id) * uint64_t(t.multipliers[layer * t.ngram + n]);
       rolling = n == 0 ? product : rolling ^ product;
       if (n == 0) continue;
@@ -52,6 +56,11 @@ inline void engramRows(const EngramHashTables &t, std::span<const uint32_t> toke
       }
     }
   }
+}
+
+inline void engramRows(const EngramHashTables &t, std::span<const uint32_t> tokens, uint64_t position,
+                       uint32_t *out) {
+  engramRows(t, tokens, position, out, [](uint64_t) { return false; });
 }
 
 } // namespace splash::model

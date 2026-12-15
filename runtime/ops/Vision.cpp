@@ -6,6 +6,7 @@
 #include "ops/BufferExtent.hpp"
 #include "ops/DenseAttention.hpp"
 #include "ops/InklingVision.hpp"
+#include "ops/DeepSeek41Vision.hpp"
 
 #include <algorithm>
 #include <array>
@@ -101,14 +102,17 @@ void requireWeights(const VisionWeights &model) {
 // Whole pages, each tower's the sum of its tensors' (alignUp), so the arena
 // Metal allocates is as large (arenaBytes).
 uint64_t ImageEncoder::scratchBytes(const VisionLayout &layout, uint32_t maximumPatches) {
-  return layout.tower == VisionTower::Inkling ? InklingVision::scratchBytes(layout, maximumPatches)
-                                              : Vision::scratchBytes(layout, maximumPatches);
+  if (layout.tower == VisionTower::Inkling) return InklingVision::scratchBytes(layout, maximumPatches);
+  if (layout.tower == VisionTower::DeepSeek41) return DeepSeek41Vision::scratchBytes(layout, maximumPatches);
+  return Vision::scratchBytes(layout, maximumPatches);
 }
 
 std::shared_ptr<ImageEncoder> ImageEncoder::make(metal::MetalBackend &backend, const VisionWeights &model,
                                                  uint32_t maximumPatches) {
   if (model.layout.tower == VisionTower::Inkling)
     return std::make_shared<InklingVision>(backend, model, maximumPatches);
+  if (model.layout.tower == VisionTower::DeepSeek41)
+    return std::make_shared<DeepSeek41Vision>(backend, model, maximumPatches);
   return std::make_shared<Vision>(backend, model, maximumPatches);
 }
 
@@ -119,12 +123,12 @@ void ImageEncoder::preparePipelines(metal::MetalBackend &backend, const VisionWe
   // refuses it.
   if (model.layout != visionLayout(model.layout.tower, model.layout.outputHiddenSize))
     return;
-  constexpr ImageGrid grid{2, 2};
+  const ImageGrid grid = model.layout.tower == VisionTower::DeepSeek41 ? ImageGrid{3, 3} : ImageGrid{2, 2};
   const std::shared_ptr<ImageEncoder> encoder = make(backend, model, static_cast<uint32_t>(grid.patches()));
   const MetalBuffer pixels =
       backend.allocateBuffer(grid.pixelBytes(model.layout.patchSize), metal::BufferStorage::Shared, "image pixels");
   const MetalBuffer embeddings =
-      backend.allocateBuffer(uint64_t{grid.mergedTokens()} * model.layout.outputHiddenSize * kBf16Bytes,
+      backend.allocateBuffer(uint64_t{grid.spanTokens(model.layout.tower)} * model.layout.outputHiddenSize * kBf16Bytes,
                              metal::BufferStorage::Private, "image embeddings");
   CommandGraph graph;
   graph.prepareAlternates();

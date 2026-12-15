@@ -1015,8 +1015,7 @@ struct Runtime::Impl {
   }
 
   uint64_t embeddingBytes(const ImageSpan &span) const {
-    return uint64_t{span.grid().mergedTokens()} *
-           geometry.target.hiddenSize * sizeof(uint16_t);
+    return uint64_t{span.tokens} * geometry.target.hiddenSize * sizeof(uint16_t);
   }
 
   // The bytes of an image's pixels in the tower's patches.
@@ -2167,7 +2166,15 @@ struct Runtime::Impl {
   // A request as the target reads it beyond a step's rows: its tokens, a
   // prefill's its prompt, and their RoPE positions.
   static QwenTargetRequest targetRequest(const Request &entry) {
-    return {entry.tokens, [&entry](uint64_t logical) { return ropePosition(entry, logical); }};
+    std::function<bool(uint64_t)> isImage;
+    if (!entry.images.empty()) {
+      isImage = [&entry](uint64_t logical) {
+        for (const ImageState &image : entry.images)
+          if (logical >= image.span.offset && logical < image.span.end()) return true;
+        return false;
+      };
+    }
+    return {entry.tokens, [&entry](uint64_t logical) { return ropePosition(entry, logical); }, std::move(isImage)};
   }
 
   // The states a sequence of `rows` rows captures inside them, in their

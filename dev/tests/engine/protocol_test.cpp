@@ -867,6 +867,26 @@ void testPromptAndImageSpanRejections() {
   expectRequestIssue(test, wide, IssueCode::InvalidPayloadLength);
   ProtocolLimits none = inkling;
   none.imagePatchPixels = 0;
+  // DeepSeek-V4.1's 14-pixel patches allow arbitrary patch sides and merge 3x3
+  // with start, per-row newline, and end delimiter tokens.
+  ProtocolLimits deepseek;
+  deepseek.imagePatchPixels = 14;
+  deepseek.visionTower = splash::ops::VisionTower::DeepSeek41;
+  RequestFrame dsImg = withSpan([](ImageSpan &span) {
+    span.gridHeight = 4;
+    span.gridWidth = 5;
+    span.tokens = 2 * (2 + 1) + 2;
+  });
+  dsImg.promptTokens.assign(16, 129264);
+  dsImg.imagePixels.resize(dsImg.imageSpans[0].pixelBytes(14), 127);
+  auto decodedDs = decodeClient(peer::serialize(dsImg), deepseek);
+  CHECK(test, decodedDs && std::get<RequestFrame>(std::move(*decodedDs.value)) == dsImg);
+  RequestFrame dsAsQwenPixels = dsImg;
+  dsAsQwenPixels.imagePixels.resize(dsAsQwenPixels.imageSpans[0].pixelBytes(16), 127);
+  expectRequestIssue(test, dsAsQwenPixels, IssueCode::InvalidCount); // rejected under Qwen even-side rules
+  RequestFrame badDsTokens = dsImg;
+  badDsTokens.imageSpans[0].tokens = 4;
+  expectRequestIssue(test, badDsTokens, IssueCode::InvalidCount, deepseek);
   CHECK(test, validateLimits(none).has_value());
 }
 

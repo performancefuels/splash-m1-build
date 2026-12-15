@@ -774,9 +774,10 @@ def _validate_processor(config, family):
         if any(config.get(key, value) != value for key, value in expected.items()):
             raise models.ModelError("unsupported vision preprocessing configuration")
         return
+    merge = 3 if family.image_format.name == "deepseek41" else 2
     expected = {
         "patch_size": family.image_format.patch,
-        "merge_size": 2,
+        "merge_size": merge,
         "image_mean": [0.5, 0.5, 0.5],
         "image_std": [0.5, 0.5, 0.5],
     }

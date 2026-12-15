@@ -233,14 +233,14 @@ int main(int argc, char **argv) {
       std::ifstream gridFile(fixture + "/grid.txt");
       gridFile >> grid.height >> grid.width;
       if (!(gridFile >> grid.contentHeight >> grid.contentWidth)) grid.contentHeight = grid.contentWidth = 0;
-      if (!grid.valid())
+      if (!grid.validFor(descriptor.vision.tower))
         throw std::runtime_error("fixture grid is invalid");
       const std::vector<uint8_t> pixelBytes = readFile(fixture + "/pixels.bin");
       if (pixelBytes.size() != grid.pixelBytes(descriptor.vision.patchSize))
-        throw std::runtime_error("fixture pixels do not match the grid");
+        throw std::runtime_error("fixture pixels do not match the model");
       const std::vector<uint8_t> expectedBytes =
           readFile(fixture + "/expected_fp32.bin");
-      if (expectedBytes.size() != uint64_t{grid.mergedTokens()} *
+      if (expectedBytes.size() != uint64_t{grid.spanTokens(descriptor.vision.tower)} *
                                       descriptor.vision.outputHiddenSize *
                                       sizeof(float))
         throw std::runtime_error("fixture projection does not match the model");

@@ -1068,6 +1068,22 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
     }
     return;
   }
+  if (layout.tower == ops::VisionTower::DeepSeek41) {
+    if (vision[@"model_type"])
+      requireEqual(requireString(vision, @"model_type", "vision config model_type"), "deepseek_v41_vision",
+                   sourceName(source), "vision config model_type");
+    requireNumbers(vision, sourceName(source), "vision config",
+                   {{"num_hidden_layers", layout.depth},
+                    {"hidden_size", layout.hiddenSize},
+                    {"num_attention_heads", layout.heads},
+                    {"intermediate_size", layout.intermediateSize},
+                    {"patch_size", layout.patchSize},
+                    {"downsample_ratio", layout.spatialMerge},
+                    {"rope_theta", static_cast<uint32_t>(SPLASH_DEEPSEEK41_VISION_ROPE_THETA)},
+                    {"max_image_tokens", 1024},
+                    {"min_pixels", 295936}});
+    return;
+  }
   requireNumbers(vision, sourceName(source), "vision config",
                  {{"depth", layout.depth},
                   {"hidden_size", layout.hiddenSize},
@@ -1189,7 +1205,8 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
   std::visit(
       [&](const auto &layout) {
         result.capabilities = {layout.vocabularySize,
-                               layout.nativeContextTokens, sparseKvShape(layout), vision.patchSize};
+                               layout.nativeContextTokens, sparseKvShape(layout), vision.patchSize,
+                               vision.tower};
         result.targetKvLayout = layout.kvLayout();
         result.stateLayout = {layout.gdnStateLayout(), draft.stateLayout()};
       },
@@ -1231,7 +1248,8 @@ bool ModelDescriptor::valid() const noexcept {
                capabilities.sparseKv == sparseKvShape(layout) &&
                (!capabilities.sparseKv || capabilities.sparseKv->blockTokens == SPLASH_ATTENTION_BLOCK_TOKENS) &&
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
-               capabilities.imagePatchPixels == vision.patchSize && draftFits &&
+               capabilities.imagePatchPixels == vision.patchSize &&
+               capabilities.visionTower == vision.tower && draftFits &&
                layout.kvLayout() == targetKvLayout &&
                layout.gdnStateLayout() == stateLayout.target;
       },

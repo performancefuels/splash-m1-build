@@ -229,6 +229,40 @@ class DeepSeek41SevenPartTests(unittest.TestCase):
         ):
             self.check(directory)
 
+    def test_deepseek41v_mmproj_derives_vision_and_processor_configs(self):
+        vision = self.metadata(
+            {
+                "general.architecture": "clip",
+                "clip.projector_type": "deepseek41v",
+                "clip.use_silu": True,
+                "clip.vision.block_count": 32,
+                "clip.vision.embedding_length": 1024,
+                "clip.vision.attention.head_count": 16,
+                "clip.vision.feed_forward_length": 2816,
+                "clip.vision.patch_size": 14,
+                "clip.vision.projector.scale_factor": 3,
+                "clip.vision.projection_dim": 5120,
+                "clip.vision.image_min_pixels": 295936,
+                "clip.vision.image_mean": [0.5, 0.5, 0.5],
+                "clip.vision.image_std": [0.5, 0.5, 0.5],
+            },
+            "mmproj.gguf",
+        )
+        vcfg = gguf.vision_config(vision)
+        self.assertEqual(vcfg["model_type"], "deepseek_v41_vision")
+        self.assertEqual((vcfg["patch_size"], vcfg["downsample_ratio"]), (14, 3))
+        pcfg = gguf.processor_config(vision)
+        self.assertEqual(
+            pcfg,
+            {
+                "patch_size": 14,
+                "merge_size": 3,
+                "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5],
+            },
+        )
+        upstream._validate_processor(pcfg, DEEPSEEK)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -520,7 +520,7 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   group.lanes = lanes;
   MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().ggufRouterTile);
+                 plan.configuration().ggufRouterTile, weights.imageSelectionBias, buffers.imageRows);
   // The expert passes launch the live tiles alone, on grids the grouping
   // writes with the tile count: a one-lane 35B decode step fills a median of
   // 30 of the 65 tiles it could, and the idle ones' threadgroups, returning at
@@ -609,7 +609,8 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                     const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                     const metal::MetalBuffer &scores,
                     const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                    MoeShape shape, FloatTile routerTile) {
+                    MoeShape shape, FloatTile routerTile, const metal::MetalBuffer &imageSelectionBias,
+                    const metal::MetalBuffer &imageRows) {
   // The router's fp32 scores, in the format its checkpoint holds it
   // (BlockMoeWeights), in rows of routerWidth() expert slots, as the select
   // kernel of that width reads, which weights gated shared slices by the
@@ -628,9 +629,17 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
   if (shape.router == MoeRouter::SqrtSoftplusNormalized) {
     requireBytes(selectionBias, uint64_t{shape.experts} * sizeof(float), "MoE selection bias");
     bindings.push_back(selectionBias);
+    if (imageSelectionBias && imageRows) {
+      requireBytes(imageSelectionBias, uint64_t{shape.experts} * sizeof(float), "MoE image selection bias");
+      requireBytes(imageRows, rows, "MoE image rows");
+      bindings.push_back(imageSelectionBias);
+      bindings.push_back(imageRows);
+    }
   }
   bindings.insert(bindings.end(), {selected, routingWeights});
-  graph.add(select, std::move(bindings), route, {rows, 1, 1}, {width, 1, 1});
+  const std::string kernel =
+      (shape.router == MoeRouter::SqrtSoftplusNormalized && imageSelectionBias && imageRows) ? select + "_vl" : select;
+  graph.add(kernel, std::move(bindings), route, {rows, 1, 1}, {width, 1, 1});
 }
 
 uint32_t MoE::expertLoadGroups(const MoeExpertLoadParams &params) noexcept {

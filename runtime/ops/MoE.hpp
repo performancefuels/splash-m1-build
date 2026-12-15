@@ -323,6 +323,8 @@ struct BlockMoeWeights final {
   QuantizedSegment sharedScalarGate; // [1][hidden]
   // A biased selection's or SqrtSoftplusNormalized router's selection bias, F32 [experts].
   metal::MetalBuffer selectionBias = {};
+  // Optional vision-token router selection bias (exp_probs_b_vl.bias), F32 [experts].
+  metal::MetalBuffer imageSelectionBias = {};
   BlockExpertProjection gate;
   BlockExpertProjection up;
   BlockExpertProjection down;
@@ -556,6 +558,8 @@ struct MoeBuffers final {
   // prompt chunk has no lanes: every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
+  // Optional per-row image-token mask (uint8_t[rows]) for VL selection bias.
+  metal::MetalBuffer imageRows = {};
 };
 
 // What a MoE block's combine reads (kernels/shared/moe.metal moe_combine):
@@ -642,7 +646,9 @@ struct MoE final {
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatTile routerTile);
+                        MoeShape shape, FloatTile routerTile,
+                        const metal::MetalBuffer &imageSelectionBias = {},
+                        const metal::MetalBuffer &imageRows = {});
   // A streamed experts' load (MoeExpertStream::addLoad): the gate, up and
   // down projections of up to `jobs` experts, job j's projection z staged in
   // `staging` as native rows or as the planes its checkpoint stores, plane s

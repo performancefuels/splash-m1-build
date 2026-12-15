@@ -377,6 +377,58 @@ void routerTest(MetalBackend &backend, uint32_t rows, bool fullWidth = false) {
   check(weightError < 1e-5, at + "normalized weights times 1.5 within 1e-5 (" + scientific(weightError) + ")");
 }
 
+void vlRouterTest(MetalBackend &backend) {
+  ops::MoeShape shape = kRouterShape;
+  const uint32_t hidden = shape.hiddenSize, experts = shape.experts, topK = shape.expertsPerToken;
+  const uint32_t routes = shape.routesPerToken(), rows = 4;
+  std::mt19937 rng(91);
+  std::vector<uint16_t> input(size_t(rows) * hidden);
+  for (uint16_t &v : input) v = bf16(std::normal_distribution<float>(0.0f, 1.0f)(rng));
+  std::vector<float> router = randoms(rng, size_t(experts) * hidden, 0.05f);
+  std::vector<float> textBias = randoms(rng, experts, 0.2f);
+  std::vector<float> vlBias = randoms(rng, experts, 0.2f);
+  for (uint32_t e = 0; e < topK; ++e) {
+    textBias[e] += 10.0f;
+    vlBias[experts - 1 - e] += 10.0f;
+  }
+  std::vector<uint8_t> imageRows{0, 1, 0, 1};
+  MetalBuffer inputBuf = upload(backend, input), routerBuf = upload(backend, router),
+              textBiasBuf = upload(backend, textBias), vlBiasBuf = upload(backend, vlBias),
+              maskBuf = upload(backend, imageRows);
+  MetalBuffer scores = scratch(backend, uint64_t{rows} * shape.routerWidth() * sizeof(float));
+  MetalBuffer selected = scratch(backend, uint64_t{rows} * routes * sizeof(uint32_t));
+  MetalBuffer weights = scratch(backend, uint64_t{rows} * routes * sizeof(float));
+  CommandGraph graph;
+  ops::MoE::addRoutes(graph, inputBuf, ops::QuantizedSegment::floats(experts, hidden, routerBuf), {}, textBiasBuf,
+                      scores, selected, weights, rows, shape, ops::FloatTile::Simdgroup, vlBiasBuf, maskBuf);
+  run(backend, graph);
+  const std::vector<uint32_t> gotSelected = download<uint32_t>(selected, size_t(rows) * routes);
+  const std::vector<float> gotWeights = download<float>(weights, size_t(rows) * routes);
+  bool ok = true;
+  for (uint32_t r = 0; r < rows; ++r) {
+    const auto &activeBias = imageRows[r] ? vlBias : textBias;
+    std::vector<double> w(experts), key(experts);
+    for (uint32_t e = 0; e < experts; ++e) {
+      double score = 0.0;
+      for (uint32_t d = 0; d < hidden; ++d)
+        score += double(f32(input[size_t(r) * hidden + d])) * router[size_t(e) * hidden + d];
+      w[e] = std::sqrt(softplus(score));
+      key[e] = w[e] + activeBias[e];
+    }
+    std::vector<uint32_t> order(experts);
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return key[a] > key[b]; });
+    double sum = 0.0;
+    for (uint32_t k = 0; k < topK; ++k) sum += w[order[k]];
+    for (uint32_t k = 0; k < topK; ++k) {
+      const double want = w[order[k]] / (sum + 1e-20) * shape.routeScale;
+      ok = ok && gotSelected[size_t(r) * routes + k] == order[k] &&
+           std::fabs(gotWeights[size_t(r) * routes + k] - want) / want < 1e-5;
+    }
+  }
+  check(ok, "VL router: image rows select with exp_probs_b_vl and text rows with exp_probs_b");
+}
+
 // DeepSeek-V4.1-Flash's attention: 64 heads over latents of 512 values, a
 // window of 128 latents and up to 512 compressed ones per row.
 constexpr uint32_t kHeads = 64, kLatent = LATENT_ATTENTION_DIM, kWindow = 128, kSelected = 512;
@@ -1398,6 +1450,19 @@ void engramHashTest() {
     same = same && std::equal(rows.begin(), rows.end(), kEngramRows.begin() + position * 48);
   }
   check(same, "Engram hash: each token's 48 rows the reference's, from the sequence's start on");
+  // Image span tokens block n-gram lookback to padToken (DEAD).
+  std::array<uint32_t, 48> unmasked{}, masked{}, padOnly{};
+  splash::model::engramRows(tables, kEngramTokens, 5, unmasked.data(), [](uint64_t) { return false; });
+  splash::model::engramRows(tables, kEngramTokens, 5, masked.data(), [](uint64_t p) { return p == 3 || p == 4; });
+  const std::vector<uint32_t> padPrefix{2, 2, 2, 2, 2, kEngramTokens[5]};
+  splash::model::engramRows(tables, padPrefix, 5, padOnly.data());
+  check(masked == padOnly && masked != unmasked, "Engram hash: image token blocks prior n-gram lookback");
+  std::array<uint32_t, 48> deadSelf{};
+  splash::model::engramRows(tables, kEngramTokens, 4, deadSelf.data(), [](uint64_t p) { return p == 4; });
+  const std::vector<uint32_t> allPad(8, 2);
+  std::array<uint32_t, 48> wantDead{};
+  splash::model::engramRows(tables, allPad, 4, wantDead.data());
+  check(deadSelf == wantDead, "Engram hash: position inside image span hashes as pad");
 }
 
 void engramGateTest(MetalBackend &backend, uint32_t rows) {
@@ -1442,6 +1507,41 @@ void engramGateTest(MetalBackend &backend, uint32_t rows) {
   }
   check(worst < 1e-5, "Engram gate, " + std::to_string(rows) + " rows: each stream plus its gated value within 1e-5 (" +
                           scientific(worst) + ")");
+}
+
+void engramGateMaskedTest(MetalBackend &backend) {
+  const uint32_t rows = 4;
+  std::mt19937 rng(79);
+  std::vector<float> streams(size_t(rows) * kWidth);
+  for (float &v : streams) v = std::normal_distribution<float>(0.0f, 1.5f)(rng);
+  std::vector<uint16_t> kv(size_t(rows) * (kStreams + 1) * kHidden);
+  for (uint16_t &v : kv) v = bf16(std::normal_distribution<float>(0.0f, 0.7f)(rng));
+  std::vector<float> weights(size_t(kStreams) * kHidden, 1.0f);
+  std::vector<uint8_t> mask{0, 1, 0, 1};
+  MetalBuffer streamBuf = upload(backend, streams), kvBuf = upload(backend, kv), weightBuf = upload(backend, weights),
+              maskBuf = upload(backend, mask);
+  CommandGraph graph;
+  ops::Engram::addGate(graph, streamBuf, kvBuf, weightBuf, kHidden, kShape.normEpsilon, rows, maskBuf);
+  run(backend, graph);
+  const std::vector<float> got = download<float>(streamBuf, size_t(rows) * kWidth);
+  // The same rows through the unmasked gate: a text row of the masked gate
+  // must be exactly its row there.
+  MetalBuffer plainBuf = upload(backend, streams);
+  CommandGraph plainGraph;
+  ops::Engram::addGate(plainGraph, plainBuf, kvBuf, weightBuf, kHidden, kShape.normEpsilon, rows);
+  run(backend, plainGraph);
+  const std::vector<float> plain = download<float>(plainBuf, size_t(rows) * kWidth);
+  bool maskedUntouched = true, textRowsGated = true, plainChanged = false;
+  for (uint32_t r = 0; r < rows; ++r) {
+    for (size_t i = 0; i < kWidth; ++i) {
+      const size_t at = size_t(r) * kWidth + i;
+      if (mask[r]) maskedUntouched = maskedUntouched && got[at] == streams[at];
+      else textRowsGated = textRowsGated && got[at] == plain[at];
+      plainChanged = plainChanged || plain[at] != streams[at];
+    }
+  }
+  check(maskedUntouched && textRowsGated && plainChanged,
+        "Engram gate masked: image rows stay untouched and text rows are the unmasked gate's");
 }
 
 // The GPU time of one run of the dispatches `add` adds to a graph: the wall
@@ -1613,6 +1713,8 @@ int main(int argc, const char *argv[]) {
       candidateTest(backend, 65'793, 65'793, 8, 2048, 1, piece, 256);
       engramHashTest();
       for (uint32_t rows : {1u, 5u}) engramGateTest(backend, rows);
+      vlRouterTest(backend);
+      engramGateMaskedTest(backend);
       // DeepSeek-V4.1-Flash's rotations, at positions up to past a million.
       const std::vector<uint32_t> positions{0, 1, 127, 65535, 65536, 1'048'575};
       latentRotationTest(backend, "window latents", {1, 512, 32, false, ops::LatentRounding::Fp8, true, 1e-20f},

@@ -604,6 +604,22 @@ void testVisionConfig(const std::filesystem::path &fixtures) {
        })
     refuses(vision.with(&SourceModel::config, refused.from, refused.to), refused.error,
             "a vision config was accepted with " + std::string(refused.to));
+  const test::TemporaryDirectory dsRoot("splash-ds-vision");
+  test::writeFile(dsRoot.path() / "model.json",
+                  R"({"version":1,"model":"community/ds41","target_format":"gguf","vision_format":"gguf"})");
+  const auto dsBytes = test::readFile(fixtures / "deepseek-v4.1-flash" / "config.json");
+  std::string dsConfig(dsBytes.begin(), dsBytes.end());
+  test::writeFile(dsRoot.path() / "config.json", dsConfig);
+  const model::ModelDescriptor dsVision = model::inspectModelRoot(dsRoot.path());
+  require(dsVision.valid() && dsVision.hasVision() &&
+              dsVision.capabilities.visionTower == ops::VisionTower::DeepSeek41 &&
+              dsVision.capabilities.imagePatchPixels == 14,
+          "DeepSeek-V4.1 GGUF vision descriptor failed");
+  const auto pos = dsConfig.find(R"("patch_size": 14)");
+  dsConfig.replace(pos, 16, R"("patch_size": 16)");
+  test::writeFile(dsRoot.path() / "config.json", dsConfig);
+  rejects([&] { static_cast<void>(model::inspectModelRoot(dsRoot.path())); },
+          "vision config patch_size mismatch", "DeepSeek-V4.1 vision config with patch_size 16 was accepted");
 }
 
 // A GGUF MoE target is served by the routed experts its config states, which

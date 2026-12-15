@@ -80,7 +80,7 @@ struct DeepSeek41Target::Rows {
 struct DeepSeek41Target::Scratch {
   uint32_t rows = 0;
   metal::MetalBuffer streams, attentionMixes, ffnMixes, selected, kept, positions, groupPositions, ffnOut;
-  metal::MetalBuffer engramIds, engramSlots, engramStaging;
+  metal::MetalBuffer engramIds, engramSlots, engramStaging, engramMask;
   metal::MetalBuffer mixChunks, branch, latentsRaw, latents, compressKv, compressGate, pooled, groupNormalized,
       compressed, indexKeysFloat, indexKeys;
   metal::MetalBuffer qa, qr, q, qRotated, indexQueries, indexRotated, indexWeights, indexScores, blockScores;
@@ -116,6 +116,7 @@ void layoutScratch(const DeepSeek41Layout &layout, const ops::ManifoldHyperShape
     s.engramIds = allocate(engramIds * 4, "deepseek41/engram-ids");
     s.engramSlots = allocate(engramIds * 4, "deepseek41/engram-slots");
     s.engramStaging = allocate(engramIds * std::max<uint64_t>(tableRowBytes, 1), "deepseek41/engram-staging");
+    s.engramMask = allocate(rows, "deepseek41/engram-mask");
   }
   if (work) {
     s.mixChunks = allocate(ops::ManifoldHyperConnection::mixScratchBytes(mhc, rows), "deepseek41/mix");
@@ -295,12 +296,12 @@ void DeepSeek41Target::project(metal::CommandGraph &graph, metal::MetalBuffer in
 // (Qwen4ExpTarget::addPleGather), projected into a key per stream and a
 // value, which the gate adds to the streams.
 void DeepSeek41Target::addEngram(metal::CommandGraph &graph, const Scratch &s, const ops::LinearScratch &linear,
-                                 bool decode, uint32_t index, uint32_t rows, uint32_t staged) const {
+                                 bool decode, uint32_t index, uint32_t rows, uint32_t staged, bool useMask) const {
   const DeepSeek41LayerWeights &layer = weights_.layers[index];
   const uint32_t table = static_cast<uint32_t>(std::popcount(d_.engramLayers & ((uint64_t{1} << index) - 1)));
   const uint32_t hidden = weights_.layout.hiddenSize, perToken = (d_.engramNgram - 1) * d_.engramHeads;
   const ops::EmbeddingWeights stagedRows{staged, d_.engramHeadDimension,
-                                         ops::StoredRows(s.engramStaging, weights_.engramFormat)};
+                                        ops::StoredRows(s.engramStaging, weights_.engramFormat)};
   const uint32_t tile = decode ? rows : kLayerTile;
   for (uint32_t begin = 0; begin < rows; begin += tile) {
     const uint32_t n = std::min(tile, rows - begin);
@@ -308,7 +309,8 @@ void DeepSeek41Target::addEngram(metal::CommandGraph &graph, const Scratch &s, c
                         s.engramRows, n * perToken);
     project(graph, s.engramRows, layer.engram->kv, s.engramKv, n, linear);
     ops::Engram::addGate(graph, rowsOf<float>(s.streams, begin, n, MHC_STREAMS * hidden), s.engramKv,
-                         engramGates_[table], hidden, d_.normEpsilon, n);
+                         engramGates_[table], hidden, d_.normEpsilon, n,
+                         useMask ? backend_.view(s.engramMask, begin, n) : metal::MetalBuffer{});
   }
 }
 
@@ -557,6 +559,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
   std::vector<std::vector<Rows>> sequences(chunks.size());
   std::vector<ops::MoePlan> plans;
   std::vector<ops::MoeBuffers> ffn(chunks.size());
+  std::vector<bool> chunkHasImages(chunks.size(), false);
   for (uint32_t c = 0; c < chunks.size(); ++c) {
     const QwenTargetPrefillChunk &chunk = chunks[c];
     const Scratch &s = prefill_[c];
@@ -565,6 +568,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
       throw std::invalid_argument("invalid DeepSeek-V4.1 prefill chunk");
     plans.push_back(operators_.moe(moeShape_, geometry_.moeRouterFormat, chunk.rows, ops::StepKind::Prefill));
     ffn[c] = {.input = chunk.buffers.normalized, .residual = zeros_, .output = s.ffnOut, .scratch = chunk.buffers.moe};
+    bool hasImages = false;
     for (uint32_t index = 0; index < chunk.sequences.size(); ++index) {
       const QwenTargetPrefillSequence &sequence = chunk.sequences[index];
       if (!sequence.auxiliaryIn || !sequence.auxiliaryOut || sequence.lane >= kLanes ||
@@ -582,8 +586,17 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
         rows.groupPositions[ratio] =
             rowsOf<uint32_t>(s.groupPositions, (index * 2 + ratio) * (s.rows + 1), s.rows + 1, 1);
       sequences[c].push_back(rows);
+      if (sequence.request.isImage)
+        for (uint32_t r = 0; r < rows.rows; ++r)
+          if (sequence.request.isImage(rows.committed + r)) {
+            hasImages = true;
+            break;
+          }
     }
+    chunkHasImages[c] = hasImages;
+    if (hasImages) ffn[c].imageRows = backend_.view(s.engramMask, 0, chunk.rows);
     if (!begins) continue;
+    if (hasImages) std::fill_n(contents<uint8_t>(s.engramMask), chunk.rows, uint8_t{0});
     // The rows' positions, each sequence's groups' positions, and its rows'
     // Engram rows, staged from the tables' file; then the streams of the
     // embedded rows.
@@ -596,10 +609,16 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
       const Rows &rows = sequences[c][index];
       if (sequence.request.tokens.size() < uint64_t{rows.committed} + rows.rows)
         throw std::logic_error("a DeepSeek-V4.1 prefill sequence lacks its tokens");
+      auto *mask = hasImages ? contents<uint8_t>(s.engramMask) : nullptr;
       for (uint32_t row = 0; row < rows.rows; ++row) {
         const uint32_t position = rows.committed + row;
         positions[rows.rowBegin + row] = position;
-        engramRows(hash, sequence.request.tokens, position, rowIds.data());
+        if (mask && sequence.request.isImage && sequence.request.isImage(position))
+          mask[rows.rowBegin + row] = 1;
+        if (sequence.request.isImage)
+          engramRows(hash, sequence.request.tokens, position, rowIds.data(), sequence.request.isImage);
+        else
+          engramRows(hash, sequence.request.tokens, position, rowIds.data());
         for (uint32_t table = 0; table < engramLayers; ++table)
           std::memcpy(ids + (uint64_t{table} * chunk.rows + rows.rowBegin + row) * perToken,
                       rowIds.data() + uint64_t{table} * perToken, perToken * sizeof(uint32_t));
@@ -629,7 +648,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
       const Scratch &s = prefill_[c];
       if (layer.engram)
         addEngram(graph, s, chunk.buffers.linearScratch, false, index, chunk.rows,
-                  engramLayers * chunk.rows * perToken);
+                  engramLayers * chunk.rows * perToken, chunkHasImages[c]);
       if (const auto slot = geometry_.captureSlot(index))
         for (const QwenTargetPrefillSequence &sequence : chunk.sequences)
           for (uint32_t i = 0; i < sequence.captureCount; ++i) {
@@ -688,7 +707,10 @@ void DeepSeek41Target::readAhead(std::span<const QwenTargetPrefillChunk> chunks)
     const uint64_t end = std::min<uint64_t>(prompt.size(), from + budget);
     if (from >= end) continue;
     for (uint64_t position = from; position < end; ++position) {
-      engramRows(hash, prompt, position, rowIds.data());
+      if (sequence->request.isImage)
+        engramRows(hash, prompt, position, rowIds.data(), sequence->request.isImage);
+      else
+        engramRows(hash, prompt, position, rowIds.data());
       for (uint32_t table = 0; table < hash.layers; ++table)
         for (uint32_t i = 0; i < perToken; ++i)
           ahead.push_back(rowIds[uint64_t{table} * perToken + i] + weights_.engramFirstRows[table]);
@@ -704,8 +726,11 @@ void DeepSeek41Target::prepareVerifyLane(uint32_t lane, uint64_t position, const
   if (request.tokens.size() < position) throw std::logic_error("DeepSeek-V4.1 verify history is shorter than its position");
   const uint32_t prior = d_.engramNgram - 1;
   auto *before = contents<uint32_t>(verify_->prior) + uint64_t{lane} * prior;
-  for (uint32_t back = 1; back <= prior; ++back)
-    before[back - 1] = position >= back ? request.tokens[position - back] : d_.engramPadToken;
+  bool blocked = false;
+  for (uint32_t back = 1; back <= prior; ++back) {
+    blocked = blocked || position < back || (request.isImage && request.isImage(position - back));
+    before[back - 1] = blocked ? d_.engramPadToken : request.tokens[position - back];
+  }
   preparedPositions_[lane] = position;
 }
 
@@ -799,7 +824,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
   for (uint32_t index = 0; index < layout.layers; ++index) {
     const DeepSeek41LayerWeights &layer = weights_.layers[index];
     if (layer.engram)
-      addEngram(graph, s, linear, true, index, rows, engramLayers * rows * (d_.engramNgram - 1) * d_.engramHeads);
+      addEngram(graph, s, linear, true, index, rows, engramLayers * rows * (d_.engramNgram - 1) * d_.engramHeads, false);
     if (const auto slot = geometry_.captureSlot(index))
       addStreamCapture(graph, s.streams, *slot, d.capturedTargetHidden, 0, rows);
     addAttention(graph, s, linear, true, index, sequences, rows, chunk.buffers.normalized,
