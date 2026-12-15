@@ -176,6 +176,7 @@ inline uint latent_select_scan(uint value, threadgroup uint *partials, uint lane
 // k-th highest key by an 8-bit radix select over the keys of the scores
 // above -inf, then the scores above it and as many equal to it as k leaves,
 // the lowest first, written in ascending order.
+[[max_total_threads_per_threadgroup(kSelectThreads)]]
 kernel void latent_index_select(device const float *scores [[buffer(0)]],
                                 device uint *selected [[buffer(1)]],
                                 constant LatentSelectParams &p [[buffer(2)]],

@@ -1938,9 +1938,7 @@ void streamedDeepSeek1214(MetalBackend &backend, const std::filesystem::path &di
                            .routeScale = 1.5f, .swigluLimit = 10.0f, .sharedGate = false};
   constexpr uint32_t layouts[] = {0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 2, 3, 3, 0, 0, 3, 0, 4, 2, 4,
                                   0, 0, 2, 5, 3, 2, 5, 4, 2, 3, 0, 3, 3, 5, 4, 4, 3, 3, 6, 7};
-  const auto compare = [&](ExpertStore &store, uint32_t layer, const Model &m, const StepPlan &step) {
-    BlockMoeWeights streamed = m.weights;
-    store.bind(layer, streamed);
+  const auto compare = [&](uint32_t layer, const Model &m, const BlockMoeWeights &streamed, const StepPlan &step) {
     require(streamed.stream != nullptr, "DeepSeek experts did not stream");
     Buffers b;
     freshRows(backend, b, m.shape);
@@ -1965,14 +1963,21 @@ void streamedDeepSeek1214(MetalBackend &backend, const std::filesystem::path &di
     for (uint32_t layout : layouts) blocks.blocks.push_back(files[layout]->blocks.blocks.front());
     const uint64_t minimum = ExpertStore::minimumBytes(blocks, shape);
     ExpertStore store(backend, blocks, shape, {.memoryBytes = minimum, .floorBytes = minimum, .readers = readers()});
+    // Bind every layer before running any step: a decode load predicts the next layer from its bound router.
+    std::vector<BlockMoeWeights> bound;
+    bound.reserve(std::size(layouts));
+    for (uint32_t layer = 0; layer < std::size(layouts); ++layer) {
+      bound.push_back(models[layouts[layer]].weights);
+      store.bind(layer, bound.back());
+    }
     const auto decode = decodeStep(backend, shape, 1);
     const auto prefill = prefillStep(backend, shape, kMaximumRows);
     std::array<bool, kDeepSeek1214Formats.size()> exercised{};
     for (uint32_t layer = 0; layer < std::size(layouts); ++layer) {
       const uint32_t layout = layouts[layer];
       require(store.liveSlots(layer) == kLaneRows * shape.expertsPerToken, "wrong DeepSeek floor slot count");
-      compare(store, layer, models[layout], decode);
-      if (!exercised[layout]) compare(store, layer, models[layout], prefill);
+      compare(layer, models[layout], bound[layer], decode);
+      if (!exercised[layout]) compare(layer, models[layout], bound[layer], prefill);
       exercised[layout] = true;
     }
   }
@@ -1984,8 +1989,11 @@ void streamedDeepSeek1214(MetalBackend &backend, const std::filesystem::path &di
   ExpertFile file(m, directory / "ds-full.bin");
   const uint64_t bytes = ExpertStore::minimumBytes(file.blocks, full);
   ExpertStore store(backend, file.blocks, full, {.memoryBytes = bytes, .floorBytes = bytes, .readers = readers()});
-  compare(store, 0, m, decodeStep(backend, full, 1, 1));
-  compare(store, 1, m, decodeStep(backend, full, 1, 5));
+  BlockMoeWeights b0 = m.weights, b1 = m.weights;
+  store.bind(0, b0);
+  store.bind(1, b1);
+  compare(0, m, b0, decodeStep(backend, full, 1, 1));
+  compare(1, m, b1, decodeStep(backend, full, 1, 5));
   printf("DeepSeek: 40 layers at the floor, eight mixed layouts, IQ2_XS 5120 x 2304 planes and outputs bitwise ok\n");
 }
 

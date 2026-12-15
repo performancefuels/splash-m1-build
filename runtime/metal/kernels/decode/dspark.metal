@@ -21,6 +21,7 @@ constant constexpr uint kProposals = SPLASH_DRAFT_PROPOSAL_TOKENS;
 // dot with the row's pre-sum of the streams (by the pre weights of the
 // row's last mix, rounded to bf16 as the sublayers read it) and the lane's
 // Markov embedding. The token is the next step's previous token.
+[[max_total_threads_per_threadgroup(kThreads)]]
 kernel void dspark_markov_step(device const float *logits [[buffer(0)]],
                                device const float *bias [[buffer(1)]],
                                device const float *streams [[buffer(2)]],
