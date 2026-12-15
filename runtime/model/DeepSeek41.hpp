@@ -290,7 +290,8 @@ class WeightFile;
                                                          uint32_t prefillChunks);
 [[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const DeepSeek41Layout &layout,
                                                             const QwenTargetGeometry &geometry,
-                                                            uint32_t prefillChunks, uint64_t tableRowBytes);
+                                                            uint32_t prefillChunks, uint64_t tableRowBytes,
+                                                            bool simdgroupMma = false);
 // The rows of each lane of a decode step `step` in DeepSeek-V4.1's own layout
 // of its lanes' rows (DeepSeek41Target): its lane cap, the most rows its
 // packed layout gives a lane, whatever rows the step takes, so that a lane's

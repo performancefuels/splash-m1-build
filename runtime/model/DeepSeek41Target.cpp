@@ -650,13 +650,14 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
     // A streamed block's load of the union of the chunks' experts, the first
     // chunk's passes over those resident before it running beside it, each
     // later chunk's after the chunk before it's (QwenTarget::addPrefillLayers).
-    const bool streams = layer.ffn.stream != nullptr;
-    if (streams)
+    bool around = layer.ffn.stream != nullptr;
+    for (size_t c = 0; around && c < chunks.size(); ++c) around = ops::MoE::aroundLoad(ffn[c], layer.ffn, plans[c]);
+    if (around)
       layer.ffn.stream->addLoad(graph, parts, layer.ffn.streamBlock,
                                 [&] { ops::MoE::addResident(graph, ffn[0], layer.ffn, plans[0]); });
     for (uint32_t c = 0; c < chunks.size(); ++c) {
       const Scratch &s = prefill_[c];
-      if (streams && c) ops::MoE::addResident(graph, ffn[c], layer.ffn, plans[c]);
+      if (around && c) ops::MoE::addResident(graph, ffn[c], layer.ffn, plans[c]);
       ops::MoE::addRouted(graph, ffn[c], layer.ffn, plans[c]);
       ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, chunks[c].rows);
     }
@@ -808,7 +809,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
     ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.attentionMixes, layer.ffnNorm.buffer,
                                              chunk.buffers.normalized, mhc_, rows);
     ops::MoE::addRouting(graph, ffn, layer.ffn, plan);
-    if (layer.ffn.stream) {
+    if (ops::MoE::aroundLoad(ffn, layer.ffn, plan)) {
       const ops::MoeLoadPart part{&ffn, &plan};
       layer.ffn.stream->addLoad(graph, std::span(&part, 1), layer.ffn.streamBlock,
                                 [&] { ops::MoE::addResident(graph, ffn, layer.ffn, plan); });
@@ -883,7 +884,7 @@ std::unique_ptr<QwenTarget> makeQwenTarget(const DeepSeek41Weights &weights, con
 }
 
 QwenTargetScratchBytes qwenTargetScratchBytes(const DeepSeek41Layout &layout, const QwenTargetGeometry &,
-                                              uint32_t prefillChunks, uint64_t tableRowBytes) {
+                                              uint32_t prefillChunks, uint64_t tableRowBytes, bool) {
   const DeepSeek41Dimensions &d = layout.deepseek;
   return DeepSeek41Target::scratchBytes(layout, {layout.hiddenSize, d.sinkhornIterations, d.hcEpsilon, d.normEpsilon},
                                         prefillChunks, tableRowBytes);

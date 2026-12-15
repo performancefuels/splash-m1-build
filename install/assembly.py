@@ -314,11 +314,22 @@ def family(path: Path):
 
 def vocabulary(path: Path) -> int:
     """The vocabulary the assembly path names serves: its DFlash2 draft's
-    (draft/config.json), which the engine refuses unless it is its target's
-    (ModelDescriptor.mm readDraftLayout)."""
-    size = models.read_json(Path(path) / "draft/config.json").get("vocab_size")
+    (draft/config.json) when present, otherwise its target's config.json
+    (vocab_size or text_config.vocab_size), which covers draft-free and DSpark
+    assemblies."""
+    root = Path(path)
+    draft_cfg = root / "draft/config.json"
+    if draft_cfg.exists():
+        source = draft_cfg
+        size = models.read_json(source).get("vocab_size")
+    else:
+        source = root / "config.json"
+        config = models.read_json(source)
+        size = config.get("vocab_size")
+        if size is None and isinstance(config.get("text_config"), dict):
+            size = config["text_config"].get("vocab_size")
     if type(size) is not int or size <= 0:
-        raise models.ModelError(f"{path}/draft/config.json names no vocabulary size")
+        raise models.ModelError(f"{source} names no vocabulary size")
     return size
 
 
