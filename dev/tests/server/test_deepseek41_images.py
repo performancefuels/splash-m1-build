@@ -10,6 +10,7 @@ import unittest
 import numpy as np
 from PIL import Image, ImageOps
 
+from dev.tests import native_peer
 from dev.tests import server_fixtures as fixtures
 from dev.tests.server.test_deepseek_format import (
     DEEPSEEK_IMAGE,
@@ -17,6 +18,7 @@ from dev.tests.server.test_deepseek_format import (
     deepseek_tokenizer,
 )
 from server import images
+from server import protocol as wire
 
 
 def encoded(image, fmt="PNG"):
@@ -165,3 +167,14 @@ class DeepSeek41ImageRequestTests(fixtures.HarnessTestCase):
             [self.image_token] * prepared.tokens,
         )
         self.assertEqual(frame.image_pixels, prepared.pixels)
+        # The span carries DeepSeek-V4.1's rule, and a request of the frame's
+        # prompt, span and pixels passes the wire's own check of it, as the
+        # engine's protocol does.
+        self.assertEqual(span.span_rule, "deepseek41")
+        wire.serialize_message(
+            native_peer.request_frame(
+                prompt_tokens=frame.prompt_tokens,
+                image_spans=frame.image_spans,
+                image_pixels=frame.image_pixels,
+            )
+        )

@@ -109,6 +109,19 @@ def example_inkling_image_request():
     )
 
 
+def example_deepseek41_image_request():
+    """DeepSeek-V4.1's image of 5 x 7 patches of 14 pixels: a 2 x 3 aligner
+    grid, a newline token after each row and start and end tokens, 10 in
+    all."""
+    span = p.ImageSpan(1, 10, 5, 7, 11, 13, patch=14, span_rule="deepseek41")
+    return replace(
+        example_request(),
+        prompt_tokens=(7, *([129264] * 10), 9),
+        image_spans=(span,),
+        image_pixels=bytes((i * 3 + 5) & 0xFF for i in range(span.pixel_bytes)),
+    )
+
+
 def example_score_request():
     return replace(
         example_request(),
@@ -787,6 +800,43 @@ class ProtocolPythonTests(unittest.TestCase):
                 self.assertIn("inside its grid", issue.message)
         whole = replace(span, content_height=40, content_width=40)
         p.serialize_message(replace(request, image_spans=(whole,)))
+
+    def test_a_deepseek41_image_request_round_trips_with_its_span_rule(self):
+        request = example_deepseek41_image_request()
+        self.assertEqual(len(request.image_pixels), 5 * 14 * 7 * 14 * 3)
+        reader = native_peer.ClientFrameReader(patch=14, span_rule="deepseek41")
+        ((message, _raw),) = reader.feed(p.serialize_message(request))
+        self.assertEqual(message, request)
+
+    def test_a_deepseek41_span_counts_its_framed_3x3_merge(self):
+        # The engine's rule for VisionTower::DeepSeek41
+        # (imageSpansValidationError): any non-empty grid, of
+        # ceil(h/3) * (ceil(w/3) + 1) + 2 tokens.
+        request = example_deepseek41_image_request()
+        (span,) = request.image_spans
+        for changed, message in (
+            (replace(span, tokens=6), "merged grid size"),
+            (replace(span, span_rule="merge2"), "even-sided"),
+            (replace(span, span_rule="merge3"), "unknown image span rule"),
+        ):
+            with self.subTest(span=changed):
+                refused = replace(request, image_spans=(changed,))
+                issue = self.assert_protocol_error(
+                    p.FailureClass.REQUEST_ERROR,
+                    p.IssueCode.INVALID_COUNT,
+                    lambda refused=refused: p.serialize_message(refused),
+                )
+                self.assertIn(message, issue.message)
+        # A single patch is a grid of its own: one aligner row, 4 tokens.
+        one = replace(span, grid_height=1, grid_width=1, tokens=4)
+        p.serialize_message(
+            replace(
+                request,
+                prompt_tokens=(7, *([129264] * 4), 9),
+                image_spans=(one,),
+                image_pixels=bytes(one.pixel_bytes),
+            )
+        )
 
     def test_request_header_and_binary_prompt(self):
         request = example_request()

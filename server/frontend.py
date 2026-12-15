@@ -455,6 +455,7 @@ class Frontend:
                     content_height=image.content_height,
                     content_width=image.content_width,
                     patch=image.patch,
+                    span_rule=image.span_rule,
                 )
             )
             expanded.extend([pad_id] * image.tokens)

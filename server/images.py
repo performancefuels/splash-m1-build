@@ -87,6 +87,9 @@ class PreparedImage:
     content_height: int = 0
     content_width: int = 0
     span_tokens: int | None = None
+    # The rule the engine holds its span to (protocol.ImageSpan.span_rule):
+    # merge2, or deepseek41 for DeepSeek-V4.1's framed 3x3 merge.
+    span_rule: str = "merge2"
 
     @property
     def tokens(self) -> int:
@@ -480,6 +483,7 @@ def prepare_deepseek41(payload: bytes, max_pixels: int = MAX_PIXELS) -> Prepared
         digest_hi,
         DEEPSEEK41_PATCH,
         span_tokens=span_tokens,
+        span_rule="deepseek41",
     )
 
 
