@@ -10,7 +10,6 @@
 
 using namespace metal;
 
-constant ushort kDs41Heads = 16;
 constant ushort kDs41HeadDim = 64;
 constant ushort kDs41Hidden = 1024;
 constant ushort kDs41Patch = 14;
