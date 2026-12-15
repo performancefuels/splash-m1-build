@@ -30,10 +30,17 @@ FLASH_NEXT = families.named("Qwen3.8-Flash-Next")
 QWEN4 = families.named("Qwen4-35B-A3B")
 FLINT = families.named("Flint")
 INKLING = families.named("Inkling-2-Mini")
+DEEPSEEK = families.named("DeepSeek-V4.1-Flash")
 # The families whose config.json fixture is the one the installer derives
 # from their GGUF, or the release's where it holds the keys of that one
-# (Inkling 2's); an MLX config.json of one is mlx-config.json.
-GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING)
+# (Inkling 2's, DeepSeek-V4.1-Flash's); an MLX config.json of one is
+# mlx-config.json.
+GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING, DEEPSEEK)
+# The families whose targets the engine loads from a GGUF only.
+GGUF_ONLY = (DEEPSEEK,)
+# The families without a released DFlash2 draft, which decode a token a
+# cycle: the engine refuses a draft for them.
+DRAFTLESS = (DEEPSEEK,)
 MODEL = "mlx-community/Qwen3.8-27B-4bit"
 # An MLX config.json (of a GGUF_CONFIGS family, the one the installer derives
 # from its GGUF, beside its MLX mlx-config.json), a DFlash2 draft config and,
@@ -108,6 +115,7 @@ GGML = {
     "Q5_K": 13,
     "Q6_K": 14,
     "IQ2_XXS": 16,
+    "IQ2_XS": 17,
     "IQ3_XXS": 18,
     "IQ1_S": 19,
     "IQ4_NL": 20,
@@ -157,7 +165,9 @@ def write_target(path, values, tensors):
 def fixture(*, native=False, family=MOE, metadata="gguf-metadata.json"):
     """A GGUF's metadata of family's (Qwen3.6-35B-A3B's by default): its
     architecture's (of the fixture `metadata`) and a tokenizer's, native=True
-    of Qwen's vocabulary size."""
+    of Qwen's vocabulary size. DeepSeek-V4.1-Flash's holds a token map, of
+    which its fixture leaves out the 129280 entries, onto the Engram hash's
+    compressed ids."""
     tokens = sorted(pre_tokenizers.ByteLevel.alphabet())
     tokens += ["ab", "<|endoftext|>", "<|im_end|>", "<think>", "<|im_start|>"]
     types = [NORMAL] * 257 + [CONTROL, CONTROL, USER_DEFINED, CONTROL]
@@ -165,17 +175,26 @@ def fixture(*, native=False, family=MOE, metadata="gguf-metadata.json"):
         padding = 248320 - len(tokens)
         tokens += [f"[unused{i}]" for i in range(padding)]
         types += [UNUSED] * padding
-    return family_config(family, metadata) | {
-        "tokenizer.ggml.model": "gpt2",
-        "tokenizer.ggml.pre": "qwen35",
-        "tokenizer.ggml.tokens": tokens,
-        "tokenizer.ggml.token_type": types,
-        "tokenizer.ggml.merges": ["a b"],
-        "tokenizer.ggml.eos_token_id": 258,
-        "tokenizer.ggml.bos_token_id": 257,
-        "tokenizer.ggml.padding_token_id": 257,
-        "tokenizer.chat_template": "{% for message in messages %}{{ message.content }}<|im_end|>{% endfor %}",
-    }
+    token_map = (
+        {"deepseek41.engram.token_map": [token % 99092 for token in range(129280)]}
+        if family is DEEPSEEK
+        else {}
+    )
+    return (
+        family_config(family, metadata)
+        | token_map
+        | {
+            "tokenizer.ggml.model": "gpt2",
+            "tokenizer.ggml.pre": "qwen35",
+            "tokenizer.ggml.tokens": tokens,
+            "tokenizer.ggml.token_type": types,
+            "tokenizer.ggml.merges": ["a b"],
+            "tokenizer.ggml.eos_token_id": 258,
+            "tokenizer.ggml.bos_token_id": 257,
+            "tokenizer.ggml.padding_token_id": 257,
+            "tokenizer.chat_template": "{% for message in messages %}{{ message.content }}<|im_end|>{% endfor %}",
+        }
+    )
 
 
 def vision_fixture():
@@ -343,11 +362,14 @@ class FakeHub:
 
 def fake_hub(test, cache, *, target=DENSE, commit="a" * 40):
     """A FakeHub publishing MODEL at commit on main and the DFlash2 draft
-    released for each family at DRAFT_COMMIT on main."""
+    released for each family that has one at DRAFT_COMMIT on main."""
     fake = FakeHub(test, cache)
     fake.publish(MODEL, commit, lambda p: mlx_target(p, target))
     for family in families.FAMILIES:
-        fake.publish(family.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, family))
+        if family.draft_repo:
+            fake.publish(
+                family.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, family)
+            )
     return fake
 
 

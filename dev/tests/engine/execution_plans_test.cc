@@ -1,5 +1,6 @@
 #include "TestChecks.hpp"
 #include "metal/abi/HyperConnection.h"
+#include "model/QwenTarget.hpp"
 #include "model/StepCosts.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
@@ -718,21 +719,21 @@ void draftGateUpScratch() {
 }
 
 // The start's precision line (activationsDescription) names, of each family
-// the goldens know on Apple9, Apple10 and Apple11 rows, only what its plans
+// the goldens know on Apple8 through Apple11, only what its plans
 // select: no projection path before a plan took one; the prefill clause once
 // its attention input's 2048-row chunk took the int8 prefill tile in af4g64,
 // as Apple10 and Apple11 do; INT8 queries where its own attention, paged or
 // relative over its pages, scores them in a chunk of 8 or 64 rows after
 // 128K tokens: never for a block-sparse target, nor over BF16 pages, nor on
-// Apple9. Off, it is bf16. A rotated PQ2_0 unit's decode tiles need its sign
+// Apple7–9. Off, it is bf16. A rotated PQ2_0 unit's decode tiles need its sign
 // buffer: linear-plan's rotatedPrecisionClause checks theirs.
 void precisionLineNamesWhatThePlansSelect() {
   constexpr uint32_t context = 131072;
   const auto names = [](const std::string &line, const char *clause) {
     return line.find(clause) != std::string::npos;
   };
-  for (const auto &[family, cores] : std::array<std::pair<uint32_t, uint32_t>, 7>{
-           {{9, 40}, {10, 10}, {10, 16}, {10, 32}, {11, 12}, {11, 20}, {10, 20}}}) {
+  for (const auto &[family, cores] : std::array<std::pair<uint32_t, uint32_t>, 8>{
+           {{8, 38}, {9, 40}, {10, 10}, {10, 16}, {10, 32}, {11, 12}, {11, 20}, {10, 20}}}) {
     DeviceCapabilities gpu = device(family);
     gpu.gpuCoreCount = cores;
     model::forEachFamily([&](const auto &model) {
@@ -740,22 +741,17 @@ void precisionLineNamesWhatThePlansSelect() {
                                 std::to_string(cores) + ": ";
       const auto variants = model.relativeAttention();
       const std::vector<RelativeAttentionVariant> relative(variants.begin(), variants.end());
-      // Each attention layer's variant, where they attend through paged
-      // attention (QwenTargetGeometry::attentionVariant).
-      std::vector<AttentionVariant> paged;
-      for (uint32_t a = 0; relative.empty() && a < model.kvLayout().attentionLayers; ++a) {
-        const AttentionVariant v{.rotated = a >= 64 || !(model.unrotatedLayers >> a & 1),
-                                 .windowTokens = model.kvLayout().windowed(a) ? model.kvLayout().windowTokens : 0};
-        if (std::find(paged.begin(), paged.end(), v) == paged.end()) paged.push_back(v);
-      }
+      splash::model::QwenTargetGeometry target(model, {});
+      target.kvLayout = model.kvLayout();
+      const auto paged = target.pagedAttentionVariants(relative);
+      require(paged.empty() == (model.deepseek.present() || !relative.empty()),
+              where + "the precision report chose the wrong attention path");
       for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
         kv::Layout layout = model.kvLayout();
         layout.format = format;
         const ExecutionPlans plans(gpu, Int8Activations::On), off(gpu, Int8Activations::Off);
-        // What the target's own attention plans select at the context's end;
-        // a layout no kernel attends over in this format is no target's.
+        // A latent target uses neither kind of attention over these pages.
         bool queries = false;
-        try {
         for (const uint32_t rows : {8U, 64U}) {
           const std::array sequence{sequenceOf(context - rows, rows)};
           for (const AttentionVariant &variant : paged)
@@ -770,10 +766,6 @@ void precisionLineNamesWhatThePlansSelect() {
                            .splitPipeline()
                            .find("q8q") != std::string::npos;
         }
-        } catch (const std::exception &error) {
-          std::cerr << where << (format == kv::Format::Int8 ? "int8" : "bf16") << " pages: " << error.what() << '\n';
-          continue;
-        }
         require(!queries || (family >= 10 && format == kv::Format::Int8 && model.kvLayout().reads != kv::Reads::SelectedBlocks),
                 where + "a plan scored INT8 queries where none may");
         const std::string before = plans.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative);
@@ -782,8 +774,9 @@ void precisionLineNamesWhatThePlansSelect() {
                     (queries || before == "auto, bf16 throughout for this model on this GPU") &&
                     off.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative) == "bf16",
                 where + "the precision line named what no plan selected: " + before);
-        const Projection af4(model.packedFullWidth, model.hiddenSize,
-                             BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, model.packedFullWidth,
+        const uint32_t width = model.deepseek.present() ? model.deepseek.queryRank : model.packedFullWidth;
+        const Projection af4(width, model.hiddenSize,
+                             BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, width,
                                                                     model.hiddenSize, {}, {}, {})}});
         const bool tile =
             plans.linear().plan(af4, 2048, LinearEpilogue::None).configuration().tile == LinearTile::GgufPrefillInt8;

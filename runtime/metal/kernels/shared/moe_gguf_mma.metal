@@ -148,8 +148,8 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
   const MoeTileDescriptor tile = tiles[t];
   const MoeGgufSegment s =
       moe_gguf_segment<Shared, Banked>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format,
-                                       p.shared_format, slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1,
-                                       smeta);
+                                       p.shared_format, p.routed_slot_bytes, slots, chunks, p.floor_slots,
+                                       p.chunk_slots, 2, sw0, sw1, smeta);
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 2);
   device bfloat *x = input + ulong(tile.first_row) * p.input_size;
   const ulong out = ulong(tile.first_row) * p.output_size;
@@ -225,8 +225,9 @@ template [[host_name("moe_expert_gguf_mma_m32_down_banked")]] kernel MoeExpertGg
 
 // Gate and up in one pass: the bindings and grid of moe_expert_gguf_m<rows>_gate_up (kernels/shared/moe_gguf.metal),
 // threadgroup (x, y) a gate and an up simdgroup on the same 32 columns of tile y of the pass's range. The gate
-// simdgroup parks bf16(gate) in its stage, which it no longer reads, and the up simdgroup writes bf16(up) * silu(gate)
-// as gguf_epilogue<EpUpWithGate> does, so the intermediate is bitwise that of the gate and up passes apart.
+// simdgroup parks bf16(gate) in its stage, which it no longer reads, and the up simdgroup writes bf16(up) * silu(gate),
+// both clamped by a SwiGLU limit (splash_swiglu), as gguf_epilogue<EpUpWithGate> does, so the intermediate is bitwise
+// that of the gate and up passes apart.
 //
 // A column tile (moe_column_tile: an expert's only tile, of at most GGUF_COLUMN_ROWS live rows) runs each
 // projection on the tile its own pass would take: the column tile for the formats of moe_mma_column_format, the 8-row
@@ -257,12 +258,12 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
-  const MoeGgufSegment gs = moe_gguf_segment<Shared, Banked>(tile.expert, p.experts, p.input_size, p.output_size,
-                                                             p.gate_routed_format, p.gate_shared_format, slots, chunks,
-                                                             p.floor_slots, p.chunk_slots, 0, gsw0, gsw1, gsmeta);
-  const MoeGgufSegment us = moe_gguf_segment<Shared, Banked>(tile.expert, p.experts, p.input_size, p.output_size,
-                                                             p.up_routed_format, p.up_shared_format, slots, chunks,
-                                                             p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
+  const MoeGgufSegment gs = moe_gguf_segment<Shared, Banked>(
+      tile.expert, p.experts, p.input_size, p.output_size, p.gate_routed_format, p.gate_shared_format,
+      p.routed_slot_bytes, slots, chunks, p.floor_slots, p.chunk_slots, 0, gsw0, gsw1, gsmeta);
+  const MoeGgufSegment us = moe_gguf_segment<Shared, Banked>(
+      tile.expert, p.experts, p.input_size, p.output_size, p.up_routed_format, p.up_shared_format,
+      p.routed_slot_bytes, slots, chunks, p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
   const uint K = p.input_size, N = p.output_size;
   static_assert(!Routes || (Rows == 8 && Shared == 0), "direct input uses one routed fragment");
   device bfloat *x = Routes ? input : input + ulong(tile.first_row) * K;
@@ -290,10 +291,11 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
   const bool gate_grid = grid && moe_mma_grid_column_format<Rows>(gs.format);
   const bool up_grid = grid && moe_mma_grid_column_format<Rows>(us.format);
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, up ? 1 : 0);
-  const auto product = [](float v, bfloat g) {
+  const float swiglu_limit = p.swiglu_limit;
+  const auto product = [swiglu_limit](float v, bfloat g) {
     const float u = float(bfloat(v));
     if constexpr (Softcap) return bfloat(SoftcappedSwiglu<4, 25>::value(u, float(g)));
-    return bfloat(u * splash_silu(float(g)));
+    return bfloat(splash_swiglu(u, float(g), swiglu_limit));
   };
   if (gate_column && up_column) {
     // As many simdgroups as the two passes' column tiles run: the even threadgroup's two take the odd one's columns

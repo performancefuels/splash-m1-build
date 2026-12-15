@@ -39,7 +39,8 @@ def values(flag, accepted, refused, repeatable=False):
 
 # Up to the native window and past it, where the engine serves the context
 # with YaRN, up to the most context any family serves (1048576, the runtime's
-# KV ceiling); K is 1024 tokens and M a million.
+# KV ceiling and DeepSeek-V4.1-Flash's native window); K is 1024 tokens and M a
+# million.
 ACCEPTED_CONTEXTS = {
     "auto": None,
     "100K": 102400,

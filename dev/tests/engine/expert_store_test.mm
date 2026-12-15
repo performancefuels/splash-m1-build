@@ -290,6 +290,15 @@ void growToCap(ExpertStore &store) {
     require(static_cast<bool>(store.growTowardCap(splash::test::admitAll)), "a store's growth to its cap was refused");
 }
 
+// The read-ahead policy the stores built from now on take: SPLASH_EXPERT_AHEAD
+// names a file of its name ("stock", "off", "keep" or "demand"), which a store
+// reads when it opens.
+void setAheadPolicy(const std::filesystem::path &directory, std::string_view policy) {
+  const std::filesystem::path file = directory / "ahead-policy";
+  std::ofstream(file, std::ios::trunc) << policy << '\n';
+  require(setenv("SPLASH_EXPERT_AHEAD", file.c_str(), 1) == 0, "the read-ahead policy was not set");
+}
+
 // Whether a load of `rows` rows is a long chunk's (ExpertStore.cpp's
 // kLongChunkRoutes), which reads every expert of its next block ahead.
 bool longChunk(const MoeShape &shape, uint32_t rows) {
@@ -1920,6 +1929,66 @@ int streamedSourceChanges(const std::string &metallibPath, const MoeShape &shape
   return 0;
 }
 
+// Replay the pack's layout changes at the floor. Keep one set of reference
+// planes per format, not one per layer. The final singleton has the widest
+// gate, up and down together; exercise its real row strides separately.
+void streamedDeepSeek1214(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr MoeShape shape{.hiddenSize = 256, .experts = 384, .expertsPerToken = 6, .expertIntermediateSize = 256,
+                           .router = splash::ops::MoeRouter::SqrtSoftplusNormalized,
+                           .routeScale = 1.5f, .swigluLimit = 10.0f, .sharedGate = false};
+  constexpr uint32_t layouts[] = {0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 2, 3, 3, 0, 0, 3, 0, 4, 2, 4,
+                                  0, 0, 2, 5, 3, 2, 5, 4, 2, 3, 0, 3, 3, 5, 4, 4, 3, 3, 6, 7};
+  const auto compare = [&](ExpertStore &store, uint32_t layer, const Model &m, const StepPlan &step) {
+    BlockMoeWeights streamed = m.weights;
+    store.bind(layer, streamed);
+    require(streamed.stream != nullptr, "DeepSeek experts did not stream");
+    Buffers b;
+    freshRows(backend, b, m.shape);
+    const auto want = runWeights(backend, m.weights, b, step);
+    const auto got = runWeights(backend, streamed, b, step);
+    const std::string at = "DeepSeek block " + std::to_string(layer) + " " + formatNames(m) + " rows=" +
+                           std::to_string(step.plan.rows());
+    require(got == want && std::ranges::none_of(got, [](uint16_t v) { return (v & 0x7f80) == 0x7f80; }),
+            at + ": nonfinite output or different from resident");
+    // After multi-pass prefill only the last load's experts are still live.
+    if (step.lanes) require(slotsHoldTheirExperts(m, streamed, b, step.plan), at + ": wrong expert plane");
+  };
+  {
+    std::vector<Model> models;
+    std::vector<std::unique_ptr<ExpertFile>> files;
+    StreamedBlocks blocks;
+    for (const auto &formats : kDeepSeek1214Formats) {
+      models.push_back(makeModel(backend, shape, formats));
+      const auto path = directory / ("ds-layout-" + std::to_string(files.size()) + ".bin");
+      files.push_back(std::make_unique<ExpertFile>(models.back(), path));
+    }
+    for (uint32_t layout : layouts) blocks.blocks.push_back(files[layout]->blocks.blocks.front());
+    const uint64_t minimum = ExpertStore::minimumBytes(blocks, shape);
+    ExpertStore store(backend, blocks, shape, {.memoryBytes = minimum, .floorBytes = minimum, .readers = readers()});
+    const auto decode = decodeStep(backend, shape, 1);
+    const auto prefill = prefillStep(backend, shape, kMaximumRows);
+    std::array<bool, kDeepSeek1214Formats.size()> exercised{};
+    for (uint32_t layer = 0; layer < std::size(layouts); ++layer) {
+      const uint32_t layout = layouts[layer];
+      require(store.liveSlots(layer) == kLaneRows * shape.expertsPerToken, "wrong DeepSeek floor slot count");
+      compare(store, layer, models[layout], decode);
+      if (!exercised[layout]) compare(store, layer, models[layout], prefill);
+      exercised[layout] = true;
+    }
+  }
+  MoeShape full = shape;
+  full.hiddenSize = 5120;
+  full.expertIntermediateSize = 2304;
+  full.experts = 8; // Keep the real projection sizes without materialising 384 fp32 experts.
+  const Model m = makeModel(backend, full, kDeepSeek1214Formats.back());
+  ExpertFile file(m, directory / "ds-full.bin");
+  const uint64_t bytes = ExpertStore::minimumBytes(file.blocks, full);
+  ExpertStore store(backend, file.blocks, full, {.memoryBytes = bytes, .floorBytes = bytes, .readers = readers()});
+  compare(store, 0, m, decodeStep(backend, full, 1, 1));
+  compare(store, 1, m, decodeStep(backend, full, 1, 5));
+  printf("DeepSeek: 40 layers at the floor, eight mixed layouts, IQ2_XS 5120 x 2304 planes and outputs bitwise ok\n");
+}
+
 // Small layouts stream below one block's capacity. Separate runs cover an
 // incompatible singleton floor and equal-plane Q4_0/IQ4_NL layouts sharing
 // a slot budget while retaining each block's decoder. Both must match the
@@ -2054,6 +2123,161 @@ int streamedNineBlockShrinkBelowExperts(MetalBackend &backend, const MoeShape &s
   }
   printf("streamed experts: 9-block shrink (%u live floor slots vs %u cap slots) bitwise %s\n", floorLiveSlots,
          streamed.slots, failures ? "FAIL" : "ok");
+  return failures;
+}
+
+// Under `policy`, "keep" or "demand", a decode step that fits a layout of
+// fewer slots than a block's experts takes over what the step before it read
+// ahead for its block, as a step of a layout that holds a block's does. A
+// store of nine blocks at its floor of one lane's routes, then at four levels
+// more up to its cap of two blocks' experts: block 7's and block 8's decode
+// steps of one router and one input, so that block 8 routes every expert read
+// ahead for it, then a prefill chunk of fresh rows, bitwise the resident
+// experts' at every level.
+int aheadKeptBelowABlock(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory,
+                         std::string_view policy) {
+  setAheadPolicy(directory, policy);
+  const Model m = makeModel(backend, shape, Q40, true);
+  ExpertFile file(m, directory / "ahead-kept.bin");
+  StreamedBlocks blocks;
+  for (int i = 0; i < 9; ++i) blocks.blocks.push_back(file.blocks.blocks[0]);
+  blocks.sources = file.blocks.sources;
+  const uint64_t minimum = ExpertStore::minimumBytes(blocks, shape);
+  const uint64_t fixed = ExpertStore::fixedBytes(blocks, shape);
+  ExpertStore store(backend, blocks, shape,
+                    {.memoryBytes = fixed + 4 * (minimum - fixed),
+                     .floorBytes = minimum,
+                     .readers = readers(),
+                     .elasticChunkBytes = 1});
+  std::vector<BlockMoeWeights> bound;
+  for (uint32_t b = 0; b < 9; ++b) {
+    bound.push_back(m.weights);
+    store.bind(b, bound.back());
+  }
+  const uint64_t chunks = store.stats().capChunks;
+  require(store.stats().chunks == 1 && chunks > 4 && store.stats().slots < shape.experts,
+          "the kept read-ahead fixture's floor is not one chunk of fewer slots than a block's experts");
+  const StepPlan decode = decodeStep(backend, shape, 1);
+  const StepPlan prefill = prefillStep(backend, shape, kMaximumRows);
+  int failures = 0;
+  uint64_t floorKept = 0, capSlots = 0;
+  for (uint64_t level = 0; level < 5; ++level) {
+    // The floor, then a quarter of the elastic chunks more a level, the last the cap.
+    while (store.stats().chunks < 1 + level * (chunks - 1) / 4)
+      require(static_cast<bool>(store.growTowardCap(splash::test::admitAll)), "a store's growth was refused");
+    capSlots = store.stats().slots;
+    Buffers buf;
+    freshRows(backend, buf, shape);
+    const std::vector<uint16_t> want = runWeights(backend, m.weights, buf, decode);
+    const std::vector<uint16_t> first = runWeights(backend, bound[7], buf, decode);
+    const ExpertStoreStats::Use before = store.stats().uses[1];
+    const std::vector<uint16_t> last = runWeights(backend, bound[8], buf, decode);
+    const ExpertStoreStats::Use after = store.stats().uses[1];
+    const bool held = slotsHoldTheirExperts(m, bound[8], buf, decode.plan);
+    const uint64_t whole = after.readAhead - before.readAhead, kept = after.prefetched - before.prefetched;
+    freshRows(backend, buf, shape);
+    const std::vector<uint16_t> wantChunk = runWeights(backend, m.weights, buf, prefill);
+    const std::vector<uint16_t> chunk = runWeights(backend, bound[0], buf, prefill);
+    if (first != want || last != want || !held || chunk != wantChunk || kept != whole || (!level && !whole)) {
+      printf("  %.*s, %llu slots: a decode step took over %llu of the %llu experts read ahead whole for its block, "
+             "or its output, its slots or a chunk's output differ from the resident experts' FAIL\n",
+             int(policy.size()), policy.data(), (unsigned long long)capSlots, (unsigned long long)kept,
+             (unsigned long long)whole);
+      ++failures;
+    }
+    if (!level) floorKept = kept;
+  }
+  printf("read-ahead kept below a block's experts (%.*s): %llu experts taken over at the floor, five levels up to "
+         "%llu slots bitwise %s\n",
+         int(policy.size()), policy.data(), (unsigned long long)floorKept, (unsigned long long)capSlots,
+         failures ? "FAIL" : "ok");
+  return failures;
+}
+
+// Under the demand-first policy a round starts its own reads before it waits
+// for the read-ahead's readers. Nine blocks of Qwen3.8-Flash-Next's experts,
+// megabytes each, share the fewest slots, a block's: block 7's decode step,
+// run again once its experts are resident, reads all of block 8's ahead on
+// one reader, which still reads when the step after it in the same command
+// stages its round. Block 8's step (`routed`) routes those experts and takes
+// them over where they are, also the one a reader still reads; block 3's
+// routes none of them and needs every place, also the one a reader still
+// writes. Both bitwise the resident experts'.
+int aheadStillRead(const std::string &metallibPath, const std::filesystem::path &directory, bool routed) {
+  MetalBackend backend(metallibPath);
+  setAheadPolicy(directory, "demand");
+  const MoeShape &shape = kFlashNextExperts;
+  const Model m = makeModel(backend, shape, Q40, true);
+  ExpertFile file(m, directory / "ahead-still-read.bin");
+  StreamedBlocks blocks;
+  for (int i = 0; i < 9; ++i) blocks.blocks.push_back(file.blocks.blocks[0]);
+  blocks.sources = file.blocks.sources;
+  const uint64_t minimum = ExpertStore::minimumBytes(blocks, shape);
+  ExpertStore store(backend, blocks, shape,
+                    {.memoryBytes = minimum, .floorBytes = minimum, .readers = readers(), .aheadReaders = 1});
+  std::vector<BlockMoeWeights> bound;
+  for (uint32_t b = 0; b < 9; ++b) {
+    bound.push_back(m.weights);
+    store.bind(b, bound.back());
+  }
+  require(store.stats().slots == shape.experts, "the fixture's slots are not one block's experts");
+  const StepPlan decode = decodeStep(backend, shape, 1);
+  const uint32_t second = routed ? 8 : 3;
+  const char *name = routed ? "an expert a reader still reads is taken over" : "a place a reader still writes is waited for";
+  const auto rowsOf = [&](const Buffers &b) {
+    const auto *output = static_cast<const uint16_t *>(b.moe.output.contents());
+    return std::vector<uint16_t>(output, output + uint64_t{decode.plan.rows()} * shape.hiddenSize);
+  };
+  int failures = 0;
+  for (int pass = 0; pass < 8 && !failures; ++pass) {
+    Buffers first, next;
+    // Rows that route every expert: the second step's round then needs every place.
+    bool every = false;
+    for (int attempt = 0; attempt < 1000 && !every; ++attempt) {
+      freshRows(backend, first, shape);
+      static_cast<void>(runWeights(backend, m.weights, first, decode));
+      const auto *selected = static_cast<const uint32_t *>(first.moe.scratch.selectedExperts.contents());
+      std::set<uint32_t> experts;
+      for (uint64_t route = 0; route < uint64_t{decode.plan.rows()} * shape.routesPerToken(); ++route)
+        if (selected[route] < shape.experts) experts.insert(selected[route]);
+      every = experts.size() == shape.experts;
+    }
+    require(every, "no rows route every expert");
+    const std::vector<uint16_t> want = runWeights(backend, m.weights, first, decode);
+    next.input = first.input;
+    next.residual = first.residual;
+    next.moe.input = bfloatBuffer(backend, next.input, "moe-input");
+    next.moe.residual = bfloatBuffer(backend, next.residual, "moe-residual");
+    next.moe.output = zeros(backend, uint64_t{kMaximumRows} * shape.hiddenSize * 2, "moe-output");
+    // Block 7's experts take the slots; its step run again finds them resident and reads block 8's ahead.
+    static_cast<void>(runWeights(backend, bound[7], first, decode));
+    for (Buffers *b : {&first, &next}) {
+      allocate(backend, *b, decode.plan);
+      std::memset(b->moe.output.contents(), 0, b->moe.output.sizeBytes());
+      verifyLanes(backend, *b, decode);
+    }
+    CommandGraph graph;
+    splash::test::addMoeStep(graph, first.moe, bound[7], decode.plan);
+    splash::test::addMoeStep(graph, next.moe, bound[second], decode.plan);
+    try {
+      static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    } catch (const MetalBackendError &error) {
+      printf("  %s: pass %d's command failed (%s) FAIL\n", name, pass, error.what());
+      return 1;
+    }
+    if (rowsOf(first) != want || rowsOf(next) != want || !slotsHoldTheirExperts(m, bound[second], next, decode.plan)) {
+      printf("  %s: pass %d's outputs or slots differ from the resident experts' FAIL\n", name, pass);
+      ++failures;
+    }
+  }
+  const ExpertStoreStats::Use use = store.stats().uses[1];
+  const uint64_t met = routed ? use.aheadLate : use.aheadFreed;
+  if (!failures && !met) {
+    printf("  %s: no round met a reader still reading FAIL\n", name);
+    ++failures;
+  }
+  printf("read-ahead still read (demand): %s, %llu times, bitwise %s\n", name, (unsigned long long)met,
+         failures ? "FAIL" : "ok");
   return failures;
 }
 
@@ -2244,19 +2468,39 @@ int refusedBankFiles(const std::filesystem::path &directory) {
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
-    const bool slotBudget = argc == 3 && std::string_view(argv[2]) == "--slot-budget";
-    const bool pinned = argc == 3 && std::string_view(argv[2]) == "--pinned-banks";
-    if (argc != 2 && !slotBudget && !pinned) {
-      std::cerr << "usage: expert_store_test <metallib> [--slot-budget|--pinned-banks]\n";
+    // --policy=<name>, last: the read-ahead policy of the run's stores (--ahead's name their own).
+    std::vector<std::string_view> arguments(argv + std::min(argc, 2), argv + argc);
+    std::string policy;
+    if (!arguments.empty() && arguments.back().starts_with("--policy=")) {
+      policy = arguments.back().substr(9);
+      arguments.pop_back();
+    }
+    const bool slotBudget = arguments.size() == 1 && arguments[0] == "--slot-budget";
+    const bool pinned = arguments.size() == 1 && arguments[0] == "--pinned-banks";
+    const bool ahead = arguments.size() == 1 && arguments[0] == "--ahead";
+    if (argc < 2 || (!arguments.empty() && !slotBudget && !pinned && !ahead)) {
+      std::cerr << "usage: expert_store_test <metallib> [--slot-budget|--pinned-banks|--ahead] "
+                   "[--policy=<stock|off|keep|demand>]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
+      if (!policy.empty()) setAheadPolicy(directory.path(), policy);
       if (pinned) return refusedBankFiles(directory.path()) || pinnedBanks(backend, directory.path());
-      if (slotBudget)
+      if (slotBudget) {
+        streamedDeepSeek1214(backend, directory.path());
         return streamedCoalescedSmallLayouts(backend, kShapes[1], directory.path()) ||
                streamedNineBlockShrinkBelowExperts(backend, kShapes[1], directory.path());
+      }
+      if (ahead) {
+        const int failed = aheadKeptBelowABlock(backend, kShapes[1], directory.path(), "keep") +
+                           aheadKeptBelowABlock(backend, kShapes[1], directory.path(), "demand") +
+                           aheadStillRead(argv[1], directory.path(), true) +
+                           aheadStillRead(argv[1], directory.path(), false);
+        std::cout << "expert_store_test --ahead: " << (failed ? "FAIL" : "PASS") << '\n';
+        return failed ? 1 : 0;
+      }
       int failures = 0;
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,

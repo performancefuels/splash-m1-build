@@ -2,7 +2,7 @@ name: Build M1/M2 1.7.7 port
 
 on:
   push:
-    branches: [build/1.7.7-m1.4-397b]
+    branches: [build/1.7.7-m1.5-ds1214]
   workflow_dispatch:
 
 permissions:
@@ -12,7 +12,7 @@ jobs:
   package:
     name: Build and package Splash (${{ matrix.runner }})
     env:
-      RELEASE_VERSION: 1.7.7-m1.4-397b
+      RELEASE_VERSION: 1.7.7-m1.5-ds1214
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     strategy:
@@ -65,7 +65,8 @@ jobs:
           targets=$(make -pn test-engine-metal PYTHON_CANDIDATES=python3 2>/dev/null \
             | sed -n -E 's/^TEST_METAL_TARGETS :?= //p' | tr ' ' '\n' \
             | grep -E '^build/(engine-tests/)?[A-Za-z0-9._-]+$' | sort -u | tr '\n' ' ')
-          make -j4 PYTHON_CANDIDATES=python3 $targets
+          # deepseek41-forward is a manual tool, outside TEST_METAL_TARGETS.
+          make -j4 PYTHON_CANDIDATES=python3 $targets build/engine-tests/deepseek41-forward
           shasum -a 256 build/*.metallib build/engine-tests/*.metallib build/splash > build/engine-tests/SHA256SUMS
 
       - uses: actions/upload-artifact@v4

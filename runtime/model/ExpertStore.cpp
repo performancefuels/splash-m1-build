@@ -14,6 +14,8 @@
 #include "model/WeightLayout.hpp"
 #include "model/WeightSource.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -27,6 +29,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -62,6 +65,23 @@ constexpr uint64_t kLongChunkRoutes = 3;
 // use for, at its value: a prompt's chunks, or a decode step, whose steps
 // route their lanes' verify rows (ops::MoeBuffers::lanes).
 enum class LoadUse : size_t { Prefill, Decode };
+
+// How a load treats what was read ahead (a trial's SPLASH_EXPERT_AHEAD, Impl::readPolicy): as it did (Stock);
+// nothing is read ahead (Off); Keep: a decode step that fits the slots of a layout of fewer than a block's
+// experts takes over what was read ahead for its block, as a step of a larger layout does, where its misses and
+// the readers' places fit the staging; DemandFirst: Keep without that condition, and a round starts its own reads
+// before it waits for the read-ahead's readers: an expert it routes that a reader still reads is taken over once
+// the round's own reads ended, and the place a reader still writes for an expert no row routes is waited for only
+// when the round runs out of free ones.
+enum class AheadPolicy : uint8_t { Stock, Off, Keep, DemandFirst };
+
+// A trace's marks of an expert a round names, above its index (SPLASH_EXPERT_TRACE, Impl::traceRound): of one it
+// routed, that it was resident or in a bank; of one read ahead, that the round routed it, that its readers read
+// it whole, still read it, or took no piece of it; of one it predicted, that it was not resident, so planned.
+constexpr uint16_t kTraceExpert = 0x0fff;
+constexpr uint16_t kTraceResident = 0x8000, kTracePinned = 0x4000;
+constexpr uint16_t kTraceRouted = 0x8000, kTraceWhole = 0x4000, kTraceReading = 0x2000, kTraceUntaken = 0x1000;
+constexpr uint16_t kTracePlanned = 0x8000;
 
 // One projection of an expert of some size: rows x columns in format, its
 // native rows rowBytes each, and the bytes of its planes. Its staged rows
@@ -400,19 +420,24 @@ struct ExpertStore::Impl {
   Impl(metal::MetalBackend &backend, ops::MoeShape shape, Geometry geometry, std::shared_ptr<SsdReaders> readers,
        unsigned aheadReaders)
       : backend(backend), shape(shape), geometry(std::move(geometry)), readers(std::move(readers)),
-        aheadReaders(aheadReaders) {}
+        aheadReaders(aheadReaders), configuredAheadReaders(aheadReaders) {}
   // The readers of a read-ahead read into this store's memory: they end the
   // pieces they took before it goes.
   ~Impl() {
     if (ahead.batch) readers->stop(*ahead.batch);
+    if (trace) std::fclose(trace);
   }
 
   // Round `round` of the `rounds` of block `block`'s load (addLoad) of `rows`
   // rows in the tiles of `parts`, for `use`; `predicted` when the step
   // predicted the next block's routes (predictionRoutes and
-  // predictionWeights), from the rows it routes (RoutedRows).
-  void load(uint32_t block, LoadUse use, uint32_t rows, bool predicted, std::span<const PartTiles> parts,
-            uint32_t round, uint32_t rounds, const RoutedRows &routed);
+  // predictionWeights), from the rows it routes (RoutedRows); `wholeDecode`
+  // when it is a decode step's one load, which the step runs around. load
+  // takes the store's mutex and traces the round, which loadRound is.
+  void load(uint32_t block, LoadUse use, uint32_t rows, bool predicted, bool wholeDecode,
+            std::span<const PartTiles> parts, uint32_t round, uint32_t rounds, const RoutedRows &routed);
+  void loadRound(uint32_t block, LoadUse use, uint32_t rows, bool predicted, bool wholeDecode,
+                 std::span<const PartTiles> parts, uint32_t round, uint32_t rounds, const RoutedRows &routed);
   void route(uint32_t block, std::span<const std::span<const MoeTileDescriptor>> parts, uint32_t rows,
              ExpertStoreStats::Use &use);
   // Whether a load of `rows` rows is at most kCycleRows: the staging
@@ -472,6 +497,12 @@ struct ExpertStore::Impl {
   void readBlockAhead(uint32_t block, LoadUse use);
   void countAhead(size_t group, size_t from, size_t to);
   void retireAhead();
+  // Reads the policy the environment's file names (SPLASH_EXPERT_AHEAD), once it was written since.
+  void readPolicy();
+  // The trace's header, and a round of a load as it ends (SPLASH_EXPERT_TRACE).
+  void traceHeader();
+  void traceRound(uint32_t block, LoadUse use, uint32_t rows, bool predicted, bool wholeDecode, uint32_t round,
+                  uint32_t rounds);
   void evict(Size &size, uint32_t slot);
   void abandon();
   void fill();
@@ -526,7 +557,14 @@ struct ExpertStore::Impl {
   const ops::MoeShape shape;
   const Geometry geometry;
   const std::shared_ptr<SsdReaders> readers;
-  const unsigned aheadReaders;
+  // The background readers a read-ahead starts on, the options' unless the policy names others, and the policy
+  // (readPolicy): SPLASH_EXPERT_AHEAD names its file, read again once it was written since.
+  unsigned aheadReaders;
+  const unsigned configuredAheadReaders;
+  AheadPolicy policy = AheadPolicy::Stock;
+  std::string policyPath;
+  uint64_t policyNode = 0;
+  int64_t policySeconds = 0, policyNanoseconds = 0;
   // What holds the sources open, and their checks (StreamedBlocks).
   std::shared_ptr<const void> files;
   std::vector<std::function<void()>> checks;
@@ -584,6 +622,15 @@ struct ExpertStore::Impl {
   uint32_t pendingBlock = kNoSlot;
   // A round's reads.
   Reads now;
+  // Of the halted read-ahead under DemandFirst (stage): the experts a round routes and took over while a reader
+  // still read them, each the read-ahead's group and pieces [from, to), the round's group, and whether what its
+  // readers ended or never took left it whole; and the experts no row routes whose places readers still write.
+  struct Late final {
+    uint32_t group = 0, mine = 0;
+    size_t from = 0, to = 0;
+    bool whole = true;
+  };
+  std::vector<Late> late, blocked;
   // The tiles of the load being routed, one span per step it serves.
   std::vector<std::span<const MoeTileDescriptor>> partTiles;
   // The load that last routed each expert of the block being loaded.
@@ -607,6 +654,17 @@ struct ExpertStore::Impl {
     LatencyHistogram pickup, work, resume;
   };
   std::array<StepTimes, 2> stepTimes;
+  // SPLASH_EXPERT_TRACE names a file every round of every load is written to as it ends (traceRound): what it
+  // routed and found resident, what was read ahead for it, what it predicted of the next block, and how long its
+  // parts took. Null unless it is set. `tracing` is the round under way.
+  std::FILE *trace = nullptr;
+  struct Tracing final {
+    AwakeClock::time_point started, staging, classified, placed, read, taken;
+    uint64_t demandBytes = 0;
+    uint16_t late = 0, freed = 0, discarded = 0;
+    std::vector<uint16_t> routed, ahead, predicted;
+    std::vector<uint8_t> record;
+  } tracing;
 };
 
 // The expert in a slot, if any, is no longer resident.
@@ -649,13 +707,16 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
       // An expert a bank holds is resident for good: it takes no slot and is read from none.
       if (const uint32_t slot = block.slot[expert]; slot == kPinnedSlot) {
         loadTable[expert] = block.tag[expert];
+        if (trace) tracing.routed.push_back(static_cast<uint16_t>(expert | kTracePinned));
         continue;
       } else if (slot != kNoSlot) {
         size.recycling.touch(slot, serial, chunk);
         loadTable[expert] = slot;
+        if (trace) tracing.routed.push_back(static_cast<uint16_t>(expert | kTraceResident));
         continue;
       }
       if (counts < 2) ++missCounts[counts][counted];
+      if (trace) tracing.routed.push_back(static_cast<uint16_t>(expert));
       pending.push_back({expert, kNoSlot});
     }
   // Consecutive experts read together (stage).
@@ -743,6 +804,9 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   std::ranges::fill(taken, uint8_t{0});
   now.groups.clear();
   now.pieces.clear();
+  late.clear();
+  blocked.clear();
+  if (trace) tracing.staging = AwakeClock::now();
   auto *jobSlots = static_cast<uint32_t *>(jobs.contents());
   const auto addJob = [&](const Group &group, uint32_t k) {
     const uint32_t expert = group.expert + k;
@@ -755,10 +819,19 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   // A read-ahead's group is one expert, and its pieces follow one another.
   // Of the pieces its readers still read (it is halted), the round waits for
   // those of an expert it stages, a few hundred us at most, and keeps the
-  // places of the others.
+  // places of the others. Under DemandFirst it waits for neither yet: what
+  // the readers never took of an expert it stages joins the round's reads,
+  // what they still read is looked at once those reads ended (late), and the
+  // places of the others are waited for only when no place is free (blocked).
+  const bool demandFirst = policy == AheadPolicy::DemandFirst;
   const std::vector<Piece> &aheadPieces = ahead.reads.pieces;
   const SsdReaders::Batch *batch = ahead.batch.get();
   const auto reading = [&](size_t piece) { return piece < batch->taken() && !batch->ended(piece); };
+  // A piece of the read-ahead that the round reads itself, into the place of its group `mine`.
+  const auto unread = [&](uint32_t mine, size_t piece) {
+    const Piece &left = aheadPieces[piece];
+    now.pieces.push_back({mine, left.z, left.p, left.from, left.to});
+  };
   for (size_t piece = 0, end = 0; batch && piece < aheadPieces.size(); piece = end) {
     const uint32_t at = aheadPieces[piece].group;
     const Group &group = ahead.reads.groups[at];
@@ -766,28 +839,51 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
     const bool routed = ahead.block == index && waiting[group.expert];
     bool ended = true;
     for (size_t rest = piece; rest < end; ++rest) {
-      while (routed && reading(rest)) std::this_thread::yield();
+      while (routed && !demandFirst && reading(rest)) std::this_thread::yield();
       ended = ended && !reading(rest);
     }
-    if (!ended) {
-      taken[group.place] = 1;
+    if (trace) {
+      uint16_t mark = static_cast<uint16_t>(group.expert | (routed ? kTraceRouted : 0));
+      if (!ended) {
+        mark |= kTraceReading;
+      } else {
+        bool whole = true, untaken = true;
+        for (size_t rest = piece; rest < end; ++rest) {
+          const bool took = rest < batch->taken();
+          whole = whole && took && !batch->failed(rest);
+          untaken = untaken && !took;
+        }
+        mark |= whole ? kTraceWhole : untaken ? kTraceUntaken : 0;
+      }
+      tracing.ahead.push_back(mark);
+    }
+    if (!routed) {
+      if (ended) {
+        countAhead(at, piece, end);
+      } else {
+        taken[group.place] = 1;
+        if (demandFirst) blocked.push_back({at, 0, piece, end, false});
+      }
       continue;
     }
-    countAhead(at, piece, end);
-    if (!routed) continue;
     taken[group.place] = 1;
     now.groups.push_back(group);
+    const uint32_t mine = static_cast<uint32_t>(now.groups.size() - 1);
     bool whole = true;
     for (size_t rest = piece; rest < end; ++rest)
-      if (rest >= batch->taken() || batch->failed(rest)) {
-        const Piece &unread = aheadPieces[rest];
-        now.pieces.push_back(
-            {static_cast<uint32_t>(now.groups.size() - 1), unread.z, unread.p, unread.from, unread.to});
+      if (rest >= batch->taken() || (ended && batch->failed(rest))) {
+        unread(mine, rest);
         whole = false;
       }
-    use.prefetched += whole;
+    if (ended) {
+      countAhead(at, piece, end);
+      use.prefetched += whole;
+    } else {
+      late.push_back({at, mine, piece, end, whole});
+    }
     addJob(now.groups.back(), 0);
   }
+  if (trace) tracing.classified = AwakeClock::now();
   const uint64_t left = std::ranges::count_if(pending, [&](const auto &entry) { return waiting[entry.first]; });
   const uint64_t due = std::max<uint64_t>(staged.size(), std::min<uint64_t>(capacity, staged.size() + left));
   uint32_t place = 0;
@@ -797,6 +893,20 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
       continue;
     }
     while (place < places.count && taken[place]) ++place;
+    if (place == places.count && !blocked.empty()) {
+      // No place is free while readers still write some for experts no row routes: once they ended, those are.
+      for (const Late &held : blocked) {
+        for (size_t rest = held.from; rest < held.to; ++rest)
+          while (reading(rest)) std::this_thread::yield();
+        countAhead(held.group, held.from, held.to);
+        taken[ahead.reads.groups[held.group].place] = 0;
+      }
+      use.aheadFreed += blocked.size();
+      if (trace) tracing.freed = static_cast<uint16_t>(tracing.freed + blocked.size());
+      blocked.clear();
+      place = 0;
+      continue;
+    }
     if (place == places.count) throw std::logic_error("an expert load's round has fewer places than experts due");
     // Consecutive experts waiting, in consecutive free places, read together.
     uint32_t count = 1;
@@ -811,12 +921,40 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
     }
     at += count;
   }
+  if (trace) tracing.placed = AwakeClock::now();
   std::atomic<uint64_t> bytes = 0;
-  readers->run(now.pieces.size(), [&](size_t task) {
-    const Piece &piece = now.pieces[task];
-    readPiece(now.groups[piece.group], piece);
-    bytes += piece.to - piece.from;
-  });
+  const auto read = [&] {
+    readers->run(now.pieces.size(), [&](size_t task) {
+      const Piece &piece = now.pieces[task];
+      readPiece(now.groups[piece.group], piece);
+      bytes += piece.to - piece.from;
+    });
+  };
+  read();
+  if (trace) tracing.read = AwakeClock::now();
+  if (!late.empty()) {
+    // The round's own reads ended, and by now so have the readers' of the experts taken over late, nearly
+    // always: what failed of those is read again.
+    now.pieces.clear();
+    for (Late &expert : late) {
+      for (size_t rest = expert.from; rest < expert.to; ++rest) {
+        while (reading(rest)) std::this_thread::yield();
+        if (rest < batch->taken() && batch->failed(rest)) {
+          unread(expert.mine, rest);
+          expert.whole = false;
+        }
+      }
+      countAhead(expert.group, expert.from, expert.to);
+      use.prefetched += expert.whole;
+    }
+    use.aheadLate += late.size();
+    read();
+  }
+  if (trace) {
+    tracing.taken = AwakeClock::now();
+    tracing.demandBytes = bytes;
+    tracing.late = static_cast<uint16_t>(late.size());
+  }
   use.readBytes += bytes;
   // What the load read is the sources' as they were opened.
   if (!staged.empty())
@@ -858,6 +996,7 @@ std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t rows, con
 // Plans a read-ahead of block `index`'s experts `experts` (most likely
 // first), which the step's `then` starts (startAhead).
 void ExpertStore::Impl::planAhead(uint32_t index, std::span<const uint32_t> experts, ExpertStoreStats::Use &use) {
+  if (policy == AheadPolicy::Off) return;
   plan.block = index;
   plan.experts.assign(experts.begin(), experts.end());
   plan.use = &use;
@@ -1242,10 +1381,25 @@ void ExpertStore::Impl::publish() {
   published.failure = failure;
 }
 
-void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, bool predicted,
+void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, bool predicted, bool wholeDecode,
                              std::span<const PartTiles> parts, uint32_t round, uint32_t rounds,
                              const RoutedRows &routed) {
   std::lock_guard lock(mutex);
+  if (!trace) return loadRound(index, loadUse, rows, predicted, wholeDecode, parts, round, rounds, routed);
+  tracing.started = tracing.staging = tracing.classified = tracing.placed = tracing.read = tracing.taken =
+      AwakeClock::now();
+  tracing.demandBytes = 0;
+  tracing.late = tracing.freed = tracing.discarded = 0;
+  tracing.routed.clear();
+  tracing.ahead.clear();
+  tracing.predicted.clear();
+  loadRound(index, loadUse, rows, predicted, wholeDecode, parts, round, rounds, routed);
+  traceRound(index, loadUse, rows, predicted, wholeDecode, round, rounds);
+}
+
+void ExpertStore::Impl::loadRound(uint32_t index, LoadUse loadUse, uint32_t rows, bool predicted, bool wholeDecode,
+                                  std::span<const PartTiles> parts, uint32_t round, uint32_t rounds,
+                                  const RoutedRows &routed) {
   // No job runs until the round's are staged; the last round's ran.
   static_cast<uint32_t *>(grid.contents())[1] = 0;
   staged.clear();
@@ -1253,7 +1407,14 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
   ExpertStoreStats::Use &use = counters.uses[static_cast<size_t>(loadUse)];
   try {
     if (round == 0) {
-      if (liveSlots(index) < shape.experts) retireAhead();
+      // A trial names another policy between decode cycles and prompts: the first block reads it.
+      if (!index) readPolicy();
+      // A layout of fewer slots than a block's experts starts a load with no read-ahead, but for a decode step
+      // that fits its slots under Keep and DemandFirst, which takes over what was read ahead for its block.
+      const bool partial = liveSlots(index) < shape.experts, keeps = wholeDecode && policy >= AheadPolicy::Keep;
+      const ExpertStoreStats::Use *const aheadUse = ahead.batch ? ahead.use : nullptr;
+      const uint64_t wholeBefore = aheadUse ? aheadUse->readAhead : 0;
+      if (partial && !keeps) retireAhead();
       // A load whose later rounds did not run (its command failed, which ends
       // the engine) left routed experts in slots the slot table names but no
       // repack wrote, which the grouping before this load took as resident.
@@ -1268,6 +1429,13 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
         partTiles.push_back({descriptors, counted->tiles});
       }
       route(index, partTiles, rows, use);
+      // Keep waits for no place: each reader of the halted read-ahead may hold one for an expert no row routes,
+      // and where the misses need those too, or the read-ahead is another block's, it goes as before.
+      if (partial && keeps && policy == AheadPolicy::Keep &&
+          (ahead.block != index || pending.size() + aheadReaders > places.count))
+        retireAhead();
+      if (trace && aheadUse && !ahead.batch)
+        tracing.discarded = static_cast<uint16_t>(aheadUse->readAhead - wholeBefore);
       ++use.loads;
     } else if (pendingBlock != index) {
       throw std::logic_error("an expert load's round follows another block's load");
@@ -1294,8 +1462,11 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
     // last repack (readBlockAhead).
     if (predicted) {
       std::vector<uint32_t> experts;
-      for (const uint32_t expert : predictedExperts(rows, routed))
-        if (blocks[index + 1].slot[expert] == kNoSlot) experts.push_back(expert);
+      for (const uint32_t expert : predictedExperts(rows, routed)) {
+        const bool absent = blocks[index + 1].slot[expert] == kNoSlot;
+        if (absent) experts.push_back(expert);
+        if (trace) tracing.predicted.push_back(static_cast<uint16_t>(expert | (absent ? kTracePlanned : 0)));
+      }
       planAhead(index + 1, experts, use);
     } else if (liveSlots(index) < shape.experts) {
       retireAhead();
@@ -1307,6 +1478,121 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
     throw;
   }
   publish();
+}
+
+// Reads the policy the environment's file names, when the store opens and again once the file was written since:
+// one line, "stock", "off", "keep" or "demand", and after "demand" the readers a read-ahead starts on, if not the
+// options' (the other policies keep those: a round that waits for no place may find more readers than it left
+// places for). Whatever else it says leaves the policy as it is.
+void ExpertStore::Impl::readPolicy() {
+  if (policyPath.empty()) return;
+  struct stat status {};
+  if (::stat(policyPath.c_str(), &status) != 0) return;
+  if (status.st_ino == policyNode && status.st_mtimespec.tv_sec == policySeconds &&
+      status.st_mtimespec.tv_nsec == policyNanoseconds)
+    return;
+  policyNode = status.st_ino;
+  policySeconds = status.st_mtimespec.tv_sec;
+  policyNanoseconds = status.st_mtimespec.tv_nsec;
+  std::FILE *file = std::fopen(policyPath.c_str(), "r");
+  if (!file) return;
+  char word[16] = {};
+  unsigned asked = 0;
+  const int fields = std::fscanf(file, "%15s %u", word, &asked);
+  std::fclose(file);
+  constexpr std::string_view names[] = {"stock", "off", "keep", "demand"};
+  const auto found = std::ranges::find(names, std::string_view(fields >= 1 ? word : ""));
+  if (found == std::end(names)) return;
+  policy = static_cast<AheadPolicy>(found - std::begin(names));
+  aheadReaders = policy == AheadPolicy::DemandFirst && fields == 2 && asked && asked <= readers->readers()
+                     ? asked
+                     : configuredAheadReaders;
+  logLine("Expert read-ahead policy: ", *found, ", ", aheadReaders, " readers.");
+}
+
+// The trace's header: "SXTR", version 1, the blocks, a block's experts, a row's routes, the staging's places and
+// the sizes (uint32 each, and one unused); per size its blocks, its slots at the cap and at the floor, an elastic
+// chunk's slots, its chunks and those of its floor (uint32 each), then a slot's bytes and the bytes an expert
+// stages (uint64 each); per block its size (uint32). Little-endian, as every round after it (traceRound).
+void ExpertStore::Impl::traceHeader() {
+  std::vector<uint8_t> &out = tracing.record;
+  out.clear();
+  const auto put = [&](auto value) {
+    const auto *bytes = reinterpret_cast<const uint8_t *>(&value);
+    out.insert(out.end(), bytes, bytes + sizeof value);
+  };
+  for (const uint32_t word : {uint32_t{0x52545853}, uint32_t{1}, static_cast<uint32_t>(blocks.size()), shape.experts,
+                              shape.expertsPerToken, places.count, static_cast<uint32_t>(sizes.size()), uint32_t{0}})
+    put(word);
+  for (const Size &size : sizes) {
+    const ExpertChunkLayout &chunks = size.chunkLayout;
+    for (const uint32_t word : {size.blocks, size.slots, chunks.first(chunks.floorChunks), chunks.chunkSlots,
+                                chunks.chunks, chunks.floorChunks})
+      put(word);
+    uint64_t slotBytes = 0, stagedBytes = 0;
+    for (const ProjectionLayout &projection : size.layout)
+      for (size_t p = 0; p < 3; ++p) {
+        slotBytes += projection.planes[p];
+        stagedBytes += projection.stagedBytes(p);
+      }
+    put(slotBytes);
+    put(stagedBytes);
+  }
+  for (const Block &block : blocks) put(block.size);
+  std::fwrite(out.data(), 1, out.size(), trace);
+}
+
+// A round's record, as it ends: "LOAD"; its block (uint16), use and policy (uint8 each); its rows (uint16), round
+// and rounds (uint8 each); its marks (bit 0 it predicted the next block's routes, bit 1 it is a decode step's one
+// load) and the read-ahead's readers (uint8 each), and its size's live slots (uint16); when it began, on the awake
+// clock (uint64 ns); how long it took to look at what was read ahead for it (the wait for its readers too, unless
+// demand first), to place its misses (a wait for places too), to read them, and to take over what readers still
+// read, and how long all of it took (uint32 ns each); the KiB its own reads read (uint32); how many experts it
+// routed, how many were read ahead, how many it predicted, how many it staged and how many still wait for a
+// later round (uint16 each); how many it took over late, how many places it waited for, and how many experts read
+// ahead whole it discarded as the load began (uint16 each); then those experts with their marks (kTrace...,
+// uint16 each): the routed ones in the order routed, those read ahead in the order read, the predicted ones most
+// likely first.
+void ExpertStore::Impl::traceRound(uint32_t index, LoadUse use, uint32_t rows, bool predicted, bool wholeDecode,
+                                   uint32_t round, uint32_t rounds) {
+  const AwakeClock::time_point ended = AwakeClock::now();
+  const auto span = [](AwakeClock::time_point from, AwakeClock::time_point to) {
+    return static_cast<uint32_t>(std::clamp<int64_t>((to - from).count(), 0, UINT32_MAX));
+  };
+  std::vector<uint8_t> &out = tracing.record;
+  out.clear();
+  const auto put = [&](auto value) {
+    const auto *bytes = reinterpret_cast<const uint8_t *>(&value);
+    out.insert(out.end(), bytes, bytes + sizeof value);
+  };
+  put(uint32_t{0x44414F4C});
+  put(static_cast<uint16_t>(index));
+  put(static_cast<uint8_t>(use));
+  put(static_cast<uint8_t>(policy));
+  put(static_cast<uint16_t>(rows));
+  put(static_cast<uint8_t>(round));
+  put(static_cast<uint8_t>(rounds));
+  put(static_cast<uint8_t>((predicted ? 1 : 0) | (wholeDecode ? 2 : 0)));
+  put(static_cast<uint8_t>(aheadReaders));
+  put(static_cast<uint16_t>(liveSlots(index)));
+  put(static_cast<uint64_t>(tracing.started.time_since_epoch().count()));
+  put(span(tracing.staging, tracing.classified));
+  put(span(tracing.classified, tracing.placed));
+  put(span(tracing.placed, tracing.read));
+  put(span(tracing.read, tracing.taken));
+  put(span(tracing.started, ended));
+  put(static_cast<uint32_t>(std::min<uint64_t>(tracing.demandBytes >> 10, UINT32_MAX)));
+  for (const size_t count :
+       {tracing.routed.size(), tracing.ahead.size(), tracing.predicted.size(), staged.size(), pending.size()})
+    put(static_cast<uint16_t>(count));
+  put(tracing.late);
+  put(tracing.freed);
+  put(tracing.discarded);
+  for (const std::vector<uint16_t> *experts : {&tracing.routed, &tracing.ahead, &tracing.predicted}) {
+    const auto *bytes = reinterpret_cast<const uint8_t *>(experts->data());
+    out.insert(out.end(), bytes, bytes + experts->size() * sizeof(uint16_t));
+  }
+  std::fwrite(out.data(), 1, out.size(), trace);
 }
 
 void ExpertStore::Impl::readBlockAhead(uint32_t index, LoadUse use) {
@@ -1485,6 +1771,17 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     for (std::array<std::vector<uint32_t>, 2> *counts : {&impl.routeCounts, &impl.missCounts})
       for (std::vector<uint32_t> &use : *counts) use.assign(impl.blocks.size() * shape.experts, 0);
   }
+  if (const char *path = std::getenv("SPLASH_EXPERT_AHEAD"); path && *path) {
+    impl.policyPath = path;
+    impl.readPolicy();
+  }
+  if (const char *path = std::getenv("SPLASH_EXPERT_TRACE"); path && *path && shape.experts <= kTraceExpert + 1U) {
+    impl.trace = std::fopen(path, "wb");
+    if (impl.trace) {
+      std::setvbuf(impl.trace, nullptr, _IOFBF, 1 << 20);
+      impl.traceHeader();
+    }
+  }
   impl.fixedBytes = fixed;
   impl.counters.capBytes += fixed;
   impl.counters.floorBytes += fixed;
@@ -1581,6 +1878,9 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   const uint64_t routable = impl.routable(block, rows);
   const uint64_t perRound = impl.roundPlaces(rows, routable);
   const uint32_t rounds = static_cast<uint32_t>((routable + perRound - 1) / perRound);
+  // The step that runs around its one load (ops::MoE::aroundLoad), which may take over a read-ahead of its block
+  // below a block's slots (AheadPolicy): a pass of a step that loads in ranges has as few rows, and takes none.
+  const bool wholeDecode = use == LoadUse::Decode && beside && rounds == 1;
   // A cycle's load predicts the next block's routes, when its experts
   // stream: that block's routing of this block's input, over the rows the
   // step routes.
@@ -1617,8 +1917,8 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   // slot table, no line of what a load's step writes.
   for (uint32_t round = 0; round < rounds; ++round) {
     graph.host(
-        [impl = impl_, block, use, rows, predicted, tiles, round, rounds, routed] {
-          impl->load(block, use, rows, predicted, tiles, round, rounds, routed);
+        [impl = impl_, block, use, rows, predicted, wholeDecode, tiles, round, rounds, routed] {
+          impl->load(block, use, rows, predicted, wholeDecode, tiles, round, rounds, routed);
         },
         timed, gpu, startAhead, round ? std::function<void()>{} : beside,
         {impl.tables, impl.loadTables, impl.staging, impl.jobs, impl.sources, impl.grid});

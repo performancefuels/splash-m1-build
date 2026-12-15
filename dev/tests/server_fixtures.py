@@ -1054,7 +1054,7 @@ def make_frontend(
     # families publish, as the server serving one does.
     options.setdefault("sampling_defaults", dataclasses.asdict(families.QWEN_SAMPLING))
     if chat_templates is None:
-        chat_templates = ChatTemplates(tokenizer)
+        chat_templates = ChatTemplates(tokenizer, efforts=chat_format.efforts)
     return request_frontend.Frontend(
         tokenizer,
         backend,

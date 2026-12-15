@@ -682,6 +682,13 @@ void narrowMoeSteps() {
       for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
           const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
+          if (shape.router == MoeRouter::SqrtSoftplusNormalized && family < 9) {
+            const MoeConfig config = plan.configuration();
+            test::require(shape.experts == 384 && shape.expertsPerToken == 6 && shape.routerWidth() == 512 &&
+                              shape.swigluLimit == 10.0f && shape.routeScale == 1.5f &&
+                              config.ggufTile == MoeGgufTile::Mma && !config.int8Passes,
+                          "Apple7/8 DeepSeek requires wide routing and clamped MMA experts");
+          }
           const bool inPlace = (family == 9 && rows <= 8) || family >= 10;
           const uint32_t tile = step == StepKind::Decode && rows > 8 && inPlace ? 16 : 8;
           test::require(plan.narrow() == inPlace && plan.tileRows() == tile,
@@ -894,7 +901,7 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
           }
         // The q/k norms of each type the family's loaders store (test::familyNorms).
         const auto ofFamily = [&](const auto &other) { return std::string_view(other.family) == f; };
-        if (library)
+        if (library && !std::is_same_v<std::decay_t<decltype(family)>, model::DeepSeek41Layout>)
           for (const bool float32 : test::normsOfFamilies(ofFamily))
             library->queryKeyNorms(name + " " + f + " " + variant + (float32 ? " f32" : " bf16") + " norms",
                                    family.attentionQueryHeads, layout, v, float32);
@@ -1258,8 +1265,13 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
         check("attention " + f + (format == kv::Format::Int8 ? " int8" : " bf16") + " window " +
                   std::to_string(v.windowTokens) + (v.rotated ? " rope" : " nope"),
               kAttentionHistories, [&](uint32_t rows, uint32_t history) {
-                const AttentionPlan plan = chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
-                return plan.splitPipeline() + " " + plan.reducePipeline();
+                // A layout of no paged attention (DeepSeek-V4.1's latent
+                // attention, whose prefill runs its own kernels) is refused
+                // alike at every chunk, as the golden records it.
+                return attempt([&] {
+                  const AttentionPlan plan = chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
+                  return plan.splitPipeline() + " " + plan.reducePipeline();
+                });
               });
     }
     // Relative attention's kernels as a chunk runs them, a dispatch's direct
