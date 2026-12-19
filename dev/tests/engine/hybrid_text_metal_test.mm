@@ -90,10 +90,13 @@ void pagedAttention(MetalBackend &backend) {
   quantizeAt(freshIndex, indexK, indexScales, first, rows, index);
 
   const SparseRows range{first, rows, end, 1, 0};
-  graph.add("sparse_token_scores_decode", {indexQ, indexK, indexScales, heads, scores, pages}, range,
+  const bool mma = backend.capabilities().isApple7Or8();
+  graph.add(mma ? "sparse_token_scores_decode_apple7_8" : "sparse_token_scores_decode",
+            {indexQ, indexK, indexScales, heads, scores, pages}, range,
             {(end + 63) / 64, (rows + 3) / 4, 1}, {128, 1, 1});
   splash::ops::SparseSelect::add(graph, scores, positions, rows, {first, end, SPARSE_KEYS, 1, 0});
-  graph.add("sparse_mqa_fp8", {q, keys, keyScales, values, valueScales, positions, out, pages}, range,
+  graph.add(mma ? "sparse_mqa_fp8_apple7_8" : "sparse_mqa_fp8",
+            {q, keys, keyScales, values, valueScales, positions, out, pages}, range,
             {1, rows, 1}, {128, 1, 1});
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 
@@ -108,7 +111,7 @@ void pagedAttention(MetalBackend &backend) {
   const auto splitOut = sharedBuffer(backend, rows * query * 2);
   const SparseRows splitRange{first, rows, end, 4, 0};
   CommandGraph splitGraph;
-  splitGraph.add("sparse_mqa_split_fp8",
+  splitGraph.add(mma ? "sparse_mqa_split_fp8_apple7_8" : "sparse_mqa_split_fp8",
                  {q, keys, keyScales, values, valueScales, positions, partials, meta, pages}, splitRange,
                  {4, rows, 1}, {128, 1, 1});
   splitGraph.add("sparse_mqa_reduce", {partials, meta, splitOut}, splitRange,
@@ -117,7 +120,7 @@ void pagedAttention(MetalBackend &backend) {
   for (uint32_t i = 0; i < rows * query; ++i)
     require(bits(splitOut)[i] == bits(out)[i], "split-K FP8 MQA differs from single-split FP8 MQA");
 
-  // Verify the 64-row MPP prefill FP8 indexer scorer matches the decode scorer.
+  // Verify the 64-row prefill FP8 indexer scorer matches the decode scorer.
   constexpr uint32_t prefillRows = 64, prefillKeys = 192;
   const uint32_t prefillPages = (prefillKeys + page - 1) / page;
   const auto pPages = sharedBuffer(backend, prefillPages * 4);
@@ -140,9 +143,11 @@ void pagedAttention(MetalBackend &backend) {
   CommandGraph scoreGraph;
   scoreGraph.add("sparse_quantize_fp8", {pRawK, pK, pKS, pPages}, SparseRows{0, prefillKeys, index, 1, 0},
                  {prefillKeys * index / 128, 1, 1}, {128, 1, 1});
-  scoreGraph.add("sparse_token_scores_prefill", {pQ, pK, pKS, pH, pPrefill, pPages}, pRange,
+  scoreGraph.add(mma ? "sparse_token_scores_prefill_apple7_8" : "sparse_token_scores_prefill",
+                 {pQ, pK, pKS, pH, pPrefill, pPages}, pRange,
                  {(prefillKeys + 63) / 64, (prefillRows + 15) / 16, 1}, {128, 1, 1});
-  scoreGraph.add("sparse_token_scores_decode", {pQ, pK, pKS, pH, pDecode, pPages}, pRange,
+  scoreGraph.add(mma ? "sparse_token_scores_decode_apple7_8" : "sparse_token_scores_decode",
+                 {pQ, pK, pKS, pH, pDecode, pPages}, pRange,
                  {(prefillKeys + 63) / 64, (prefillRows + 3) / 4, 1}, {128, 1, 1});
   static_cast<void>(backend.submitCommandAsync(scoreGraph.dispatches()).wait());
   const auto *sp = static_cast<const float *>(pPrefill.contents());
@@ -156,6 +161,7 @@ void pagedAttention(MetalBackend &backend) {
 // Compare the batched and one-row projections with different routes per
 // token, partially filled tiles and repeated use of each expert.
 void groupedExperts(MetalBackend &backend) {
+  const bool mma = backend.capabilities().isApple7Or8();
   // Cover both sides of each row-tile boundary and scatter back to shuffled routes.
   constexpr uint32_t counts[] = {1, 8, 9, 16, 17, 32, 33, 48, 49, 63, 64, 65, 128, 127, 129, 130, 131, 130, 130};
   constexpr uint32_t experts = std::size(counts);
@@ -206,7 +212,8 @@ void groupedExperts(MetalBackend &backend) {
               {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     graph.add("latent_gather_x", {x, grouped, groupedX}, {routes, 1, 1}, {128, 1, 1});
     graph.add("latent_expand", {x, codes, scales, ids, hiddenRef}, {LATENT_HIDDEN / 16, routes, 1});
-    graph.add("latent_expand_batch", {groupedX, codes, scales, grouped, tileDescs, hiddenBatch},
+    graph.add(mma ? "latent_expand_batch_apple7_8" : "latent_expand_batch",
+              {groupedX, codes, scales, grouped, tileDescs, hiddenBatch},
               {LATENT_HIDDEN / LATENT_EXPAND_TILE, tiles, 1}, splash::metal::IndirectGrid{tileDescs, 0},
               {LATENT_EXPAND_TILE, 1, 1});
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
@@ -227,7 +234,8 @@ void groupedExperts(MetalBackend &backend) {
   {
     CommandGraph graph;
     graph.add("latent_contract", {contractInRef, codes, scales, ids, outRef}, {LATENT_WIDTH / 16, routes, 1});
-    graph.add("latent_contract_batch", {contractInBatch, codes, scales, grouped, tileDescs, outBatch},
+    graph.add(mma ? "latent_contract_batch_apple7_8" : "latent_contract_batch",
+              {contractInBatch, codes, scales, grouped, tileDescs, outBatch},
               {LATENT_WIDTH / LATENT_CONTRACT_TILE, tiles, 1}, splash::metal::IndirectGrid{tileDescs, 16},
               {LATENT_CONTRACT_TILE, 1, 1});
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());

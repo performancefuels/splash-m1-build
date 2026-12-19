@@ -123,16 +123,30 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
     throw std::invalid_argument("fused text epilogue requires bf16 rows <= 8");
   requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
   requireBytes(out, uint64_t{rows} * m.outputs * (floatOutput ? 4 : 2), "text output");
+  const auto gpu = backend_.capabilities().gpuClass();
+  const bool hasMpp = gpu >= GpuClass::Apple9;
   if (m.isQ8()) {
     if (m.inputs % 32 != 0) throw std::invalid_argument("Q8 text matrix requires inputs % 32 == 0");
     requireBytes(m.values, uint64_t{m.inputs} * m.outputs, "Q8 text codes");
     requireBytes(m.scales, uint64_t{m.inputs / 32u} * m.outputs * 2, "Q8 text scales");
-    if (rows >= 32 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
+    if (!hasMpp && rows >= 9 && !floatOutput && m.outputs % DenseLinear::kOutputMultiple == 0 &&
+        m.inputs % DenseLinear::kInputMultiple == 0 && m.outputs <= zeros_.sizeBytes() / 2 &&
+        x.sizeBytes() >= uint64_t{DenseLinear::paddedRows(rows)} * m.inputs * 2) {
+      // The score tile takes more of the arena at long contexts. Never
+      // expand into live sparse views or delta.output to fit a larger matrix.
+      const uint64_t elements = uint64_t{m.inputs} * m.outputs;
+      if (elements * 2 <= unpacked_.sizeBytes()) {
+        graph.add("text_unpack_q8", {m.values, m.scales, unpacked_}, {elements / 1024, 1, 1}, {256, 1, 1});
+        linear_.add(graph, DenseWeights{unpacked_, zeros_}, m.outputs, m.inputs, x, out, rows);
+        return;
+      }
+    }
+    if (hasMpp && rows >= 32 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
         x.sizeBytes() >= uint64_t{(rows + 63u) / 64u * 64u} * m.inputs * 2) {
       // At 2048 rows the accelerator reuses each unpacked matrix across
       // 32 row tiles. Smaller batches keep their fused tile.
       const uint64_t elements = uint64_t{m.inputs} * m.outputs;
-      if (rows >= 2048 && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
+      if (rows >= 2048 && gpu != GpuClass::Apple9 &&
           m.inputs % 128 == 0 && m.outputs % 128 == 0 && m.outputs <= zeros_.sizeBytes() / 2 &&
           elements * 2 <= unpacked_.sizeBytes()) {
         graph.add("text_unpack_q8", {m.values, m.scales, unpacked_}, {elements / 1024, 1, 1}, {256, 1, 1});
@@ -143,7 +157,7 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
       }
       graph.add("text_project_q8_m64", {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {m.outputs / 64u, (rows + 63u) / 64u, 1}, {128, 1, 1});
-    } else if (rows >= 9 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
+    } else if (hasMpp && rows >= 9 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
                x.sizeBytes() >= uint64_t{(rows + 15u) / 16u * 16u} * m.inputs * 2) {
       graph.add("text_project_q8_m16", {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {m.outputs / 64u, (rows + 15u) / 16u, 1}, {128, 1, 1});
@@ -161,7 +175,7 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                       : (epilogue == TextEpilogue::Relu2 ? kQ8Relu2 : (epilogue == TextEpilogue::Add ? kQ8Add : kQ8Bf16));
       graph.add(table[rows - 1], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {(m.outputs + 7u) / 8u, 1, 1}, {128, 1, 1});
-    } else if (!floatOutput && rows >= 5 && rows <= 8 && m.outputs >= 3072 && m.outputs % 32 == 0 &&
+    } else if (hasMpp && !floatOutput && rows >= 5 && rows <= 8 && m.outputs >= 3072 && m.outputs % 32 == 0 &&
                m.inputs % 64 == 0 && x.sizeBytes() >= uint64_t{8} * m.inputs * 2) {
       const char *name = epilogue == TextEpilogue::Relu2
                              ? "text_project_q8_m8_relu2"
@@ -209,7 +223,7 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                                                                       : (epilogue == TextEpilogue::Add ? kDualAdd : kDualBf16));
     graph.add(table[rows - 1], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
               {(m.outputs + 7) / 8, 1, 1}, {128, 1, 1});
-  } else if (rows == 8 && !floatOutput && epilogue == TextEpilogue::None && m.outputs >= 8192 &&
+  } else if (hasMpp && rows == 8 && !floatOutput && epilogue == TextEpilogue::None && m.outputs >= 8192 &&
              m.outputs % 64 == 0 && m.inputs % 128 == 0 &&
              x.sizeBytes() >= uint64_t{8} * m.inputs * 2) {
     graph.add("text_project_bf16_mpp8", {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
@@ -229,11 +243,11 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                                                        : (epilogue == TextEpilogue::Add ? kSingleAdd : kSingleBf16));
     graph.add(table[rows - 5], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
               {(m.outputs + 3) / 4, 1, 1}, {128, 1, 1});
-  } else if (rows >= 16 && m.inputs % 32 == 0) {
+  } else if (hasMpp && rows >= 16 && m.inputs % 32 == 0) {
     const GgufFloatParams p{rows, m.inputs, {m.outputs, 0}, {m.outputs, 0}, {0, 0}};
     graph.add(floatOutput ? "gguf_float_na_bf16_f32" : "gguf_float_na_bf16_bf16",
               {x, m.values, out, m.values, out}, p, {(m.outputs + 31) / 32, (rows + 63) / 64, 1}, {128, 1, 1});
-  } else if (!floatOutput && rows >= 9 && m.outputs % 64 == 0 && m.inputs % 128 == 0 &&
+  } else if (hasMpp && !floatOutput && rows >= 9 && m.outputs % 64 == 0 && m.inputs % 128 == 0 &&
              x.sizeBytes() >= uint64_t{(rows + 7) / 8 * 8} * m.inputs * 2) {
     graph.add("text_project_bf16_mpp8", {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
               {m.outputs / 64, (rows + 7) / 8, 1}, {256, 1, 1});
@@ -412,6 +426,7 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
 
 void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
   const uint32_t count = rows * LATENT_ROUTES;
+  const bool mma = backend_.capabilities().isApple7Or8();
   // Only gather once the mixer and shared FFN have released packed scratch.
   if (rows >= 128)
     graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});
@@ -420,11 +435,13 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
     auto chunks = w.stream->liveChunks();
     if (rows >= 128) {
       const uint32_t tiles = count / 64 + LATENT_EXPERTS;
-      graph.add("latent_expand_batch_streamed", {groupedLatent_, slots, grouped_, tileDescs_, expertHidden_},
+      graph.add(mma ? "latent_expand_batch_streamed_apple7_8" : "latent_expand_batch_streamed",
+                {groupedLatent_, slots, grouped_, tileDescs_, expertHidden_},
                 {LATENT_HIDDEN / LATENT_EXPAND_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 0},
                 {LATENT_EXPAND_TILE, 1, 1});
       graph.addresses(chunks);
-      graph.add("latent_contract_batch_streamed", {expertHidden_, std::move(slots), grouped_, tileDescs_, expertOut_},
+      graph.add(mma ? "latent_contract_batch_streamed_apple7_8" : "latent_contract_batch_streamed",
+                {expertHidden_, std::move(slots), grouped_, tileDescs_, expertOut_},
                 {LATENT_WIDTH / LATENT_CONTRACT_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 16},
                 {LATENT_CONTRACT_TILE, 1, 1});
       graph.addresses(std::move(chunks));
@@ -450,11 +467,11 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
     }
     if (rows >= 128) {
       const uint32_t tiles = count / 64 + LATENT_EXPERTS;
-      graph.add("latent_expand_batch",
+      graph.add(mma ? "latent_expand_batch_apple7_8" : "latent_expand_batch",
                 {groupedLatent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
                 {LATENT_HIDDEN / LATENT_EXPAND_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 0},
                 {LATENT_EXPAND_TILE, 1, 1});
-      graph.add("latent_contract_batch",
+      graph.add(mma ? "latent_contract_batch_apple7_8" : "latent_contract_batch",
                 {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
                 {LATENT_WIDTH / LATENT_CONTRACT_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 16},
                 {LATENT_CONTRACT_TILE, 1, 1});
@@ -608,6 +625,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   } else {
     project(graph, w.q, input, queries_, totalRows);
   }
+  const bool mma = backend_.capabilities().isApple7Or8();
   if (anySparse) {
     norm(input, w.normQ, w.biasQ, expanded_, WIDE_WIDTH);
     project(graph, w.indexQ, expanded_, indexQ_, totalRows);
@@ -649,7 +667,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
             return backend_.view(b, uint64_t{rowBase} * bytes, uint64_t{count} * bytes);
           };
           if (count >= 16) {
-            graph.add("sparse_token_scores_prefill",
+            graph.add(mma ? "sparse_token_scores_prefill_apple7_8" : "sparse_token_scores_prefill",
                       {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
                        part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
                       SparseRows{lane.position + first, count, stride, 1, slotBias},
@@ -661,7 +679,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
                       SparseRows{lane.position + first, 1, stride, 1, slotBias}, {(stride + 31) / 32, 1, 1},
                       {128, 1, 1});
           } else {
-            graph.add("sparse_token_scores_decode",
+            graph.add(mma ? "sparse_token_scores_decode_apple7_8" : "sparse_token_scores_decode",
                       {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
                        part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
                       SparseRows{lane.position + first, count, stride, 1, slotBias},
@@ -678,12 +696,12 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     batchMeta.splits = mqaSplits;
     if (mqaSplits > 1) {
       if (fp8Kv) {
-        graph.add("sparse_mqa_split_fp8_batch",
+        graph.add(mma ? "sparse_mqa_split_fp8_batch_apple7_8" : "sparse_mqa_split_fp8_batch",
                   {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, mqaPartials_,
                    mqaMeta_},
                   batchMeta, {mqaSplits, totalRows, 1}, {128, 1, 1});
       } else {
-        graph.add("sparse_mqa_split_bf16_batch",
+        graph.add(mma ? "sparse_mqa_split_bf16_batch_apple7_8" : "sparse_mqa_split_bf16_batch",
                   {queries_, cache.keys, cache.values, positions_, mqaPartials_, mqaMeta_}, batchMeta,
                   {mqaSplits, totalRows, 1}, {128, 1, 1});
       }
@@ -692,12 +710,13 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
                 SparseRows{0u, totalRows, 0u, mqaSplits, slotBias}, {SPARSE_QUERY_HEADS, totalRows, 1},
                 {SPARSE_MQA_WIDTH, 1, 1});
     } else if (fp8Kv) {
-      graph.add("sparse_mqa_fp8_batch",
+      graph.add(mma ? "sparse_mqa_fp8_batch_apple7_8" : "sparse_mqa_fp8_batch",
                 {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, expanded_},
                 batchMeta, {1, totalRows, 1}, {128, 1, 1});
       graph.addresses(pageTables);
     } else {
-      graph.add("sparse_mqa_bf16_batch", {queries_, cache.keys, cache.values, positions_, expanded_}, batchMeta,
+      graph.add(mma ? "sparse_mqa_bf16_batch_apple7_8" : "sparse_mqa_bf16_batch",
+                {queries_, cache.keys, cache.values, positions_, expanded_}, batchMeta,
                 {1, totalRows, 1}, {128, 1, 1});
       graph.addresses(pageTables);
     }
@@ -712,23 +731,24 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
       auto laneOut = rowView(expanded_, lane.rowOffset, lane.rows, kQuery * 2);
       if (mqaSplits > 1) {
         if (fp8Kv) {
-          graph.add("sparse_mqa_split_fp8",
+          graph.add(mma ? "sparse_mqa_split_fp8_apple7_8" : "sparse_mqa_split_fp8",
                     {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos,
                      mqaPartials_, mqaMeta_, lane.pages},
                     mqaParams, {mqaSplits, lane.rows, 1}, {128, 1, 1});
         } else {
-          graph.add("sparse_mqa_split_bf16",
+          graph.add(mma ? "sparse_mqa_split_bf16_apple7_8" : "sparse_mqa_split_bf16",
                     {laneQ, cache.keys, cache.values, lanePos, mqaPartials_, mqaMeta_, lane.pages},
                     mqaParams, {mqaSplits, lane.rows, 1}, {128, 1, 1});
         }
         graph.add("sparse_mqa_reduce", {mqaPartials_, mqaMeta_, laneOut}, mqaParams,
                   {SPARSE_QUERY_HEADS, lane.rows, 1}, {SPARSE_MQA_WIDTH, 1, 1});
       } else if (fp8Kv) {
-        graph.add("sparse_mqa_fp8",
+        graph.add(mma ? "sparse_mqa_fp8_apple7_8" : "sparse_mqa_fp8",
                   {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos, laneOut, lane.pages},
                   mqaParams, {1, lane.rows, 1}, {128, 1, 1});
       } else {
-        graph.add("sparse_mqa_bf16", {laneQ, cache.keys, cache.values, lanePos, laneOut, lane.pages}, mqaParams,
+        graph.add(mma ? "sparse_mqa_bf16_apple7_8" : "sparse_mqa_bf16",
+                  {laneQ, cache.keys, cache.values, lanePos, laneOut, lane.pages}, mqaParams,
                   {1, lane.rows, 1}, {128, 1, 1});
       }
     }

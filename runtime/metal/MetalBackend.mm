@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -2128,7 +2129,7 @@ struct MetalBackend::Impl {
     // warning says so. If no spin was spinning at its release, the GPU busy
     // with other work, the check decides nothing: awake steps run as plain
     // ones for kHostStepSpinRecheck, and the first command with one after
-    // that checks again. On Apple7/8 awake steps run as plain ones, unchecked
+    // that checks again. By default on Apple7/8 awake steps run as plain ones, unchecked
     // and without a warning: a spin's buffer there starts once committed,
     // before the work ahead of its step ended, and spins out its bound beside
     // that work: a decode cycle of 49 streamed expert loads took 0.51-0.98 s
@@ -2136,7 +2137,13 @@ struct MetalBackend::Impl {
     // experts, 4.6 against 44.6 tok/s). A spin held until the work ahead ended
     // gained nothing over plain steps there.
     void checkHostStepSpin() {
-        if (capabilities.isApple7Or8()) {
+        // With a streaming store the GPU can downclock between reads. Opt in
+        // to the release check, not to spinning past a failed check.
+        static const bool forced = [] {
+            const char *value = std::getenv("SPLASH_HOST_STEP_SPIN");
+            return value && std::string_view(value) == "1";
+        }();
+        if (capabilities.isApple7Or8() && !forced) {
             nextSpinCheck = AwakeClock::time_point::max();
             return;
         }
@@ -2147,6 +2154,9 @@ struct MetalBackend::Impl {
                 case SpinCheck::Seen:
                     hostStepSpin = std::move(spin);
                     nextSpinCheck = AwakeClock::time_point::max();
+                    if (capabilities.isApple7Or8())
+                        logLine("Metal host steps keep the GPU awake on GPU family ", capabilities.appleGpuFamily,
+                                " (SPLASH_HOST_STEP_SPIN).");
                     return;
                 case SpinCheck::Unseen:
                     logWarning("Metal host steps run without keeping the GPU awake: a GPU spin did not see the "
