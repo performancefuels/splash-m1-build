@@ -1,8 +1,11 @@
 #include "metal/abi/LatentExperts.h"
+#include "metal/kernels/common/sgmatrix.h"
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace metal;
 using namespace mpp::tensor_ops;
+#endif
+using namespace metal;
 
 inline float text_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 
@@ -457,6 +460,7 @@ kernel void text_unpack_q8(device const char4 *codes [[buffer(0)]], device const
   weights[i] = bfloat4(float4(codes[i]) * float(scales[i / 8]));
 }
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 // Q8_0 decode/prefill MPP tile (M in {8, 16, 64}, N in {32, 64}, K=64):
 // 4 KiB (N=32, 2 SGs) or 8 KiB (N=64, 4 SGs) single-buffered BF16 weight stage + software-pipelined prefetch.
 template<ushort M, ushort N, ushort SGs, uint Ep = 0u>
@@ -560,6 +564,7 @@ kernel void text_project_q8_m64(device bfloat *x [[buffer(0)]], device const uch
   alignas(16) threadgroup bfloat w_stage[64 * 64]; // 8 KiB
   text_project_q8_tile_impl<64, 64, 4, 0>(x, codes, scales, y, p, w_stage, g, tid);
 }
+#endif
 
 // Generic Q8_0 projection fallback for unaligned outputs or unpadded inputs.
 template<class OutT>
@@ -614,6 +619,7 @@ kernel void text_project_q8_f32(device const bfloat *x [[buffer(0)]], device con
   text_project_q8_generic_impl(x, codes, scales, y, p, g, lane, sg);
 }
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 // MPP 8x64x128 tile for rows 5..15 (438 GB/s, single weight pass per 8 rows).
 kernel void text_project_bf16_mpp8(device bfloat *x [[buffer(0)]], device bfloat *weight [[buffer(1)]],
                                    device bfloat *y [[buffer(2)]], constant TextProjectionParams &p [[buffer(3)]],
@@ -644,6 +650,7 @@ kernel void text_project_bf16_mpp8(device bfloat *x [[buffer(0)]], device bfloat
     if (row < p.rows) y[ulong(row) * p.outputs + c0 + uint(idx[0])] = bfloat(acc[i]);
   }
 }
+#endif
 
 // Generic projection for unaligned inputs (e.g. Pixtral 588) or fp32 outputs.
 template<class T>
@@ -2019,26 +2026,14 @@ union LatentBatchStage {
   uint tile_routes[64];
 };
 
-template<bool Up, ushort M>
-__attribute__((noinline)) void latent_batch_m(device bfloat *rows_x, device const uchar *expert_packed,
-                                              device const uchar *expert_scales, device const uint *grouped_routes,
-                                              uint col0, uint start, uint row_count,
-                                              threadgroup LatentBatchStage<Up> &stage,
-                                              uint tid, device bfloat *out) {
+// Both products consume the same BF16 block before its next decode. The last
+// read barrier also protects reuse of the weight stage for the route map.
+template<bool Up, class Multiply>
+inline void latent_batch_blocks(device const uchar *expert_packed, device const uchar *expert_scales,
+                                device const uint *grouped_routes, uint col0, uint start, uint row_count,
+                                threadgroup LatentBatchStage<Up> &stage, uint tid, Multiply multiply) {
   constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
-  constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
-  constexpr ushort N = LatentBatchStage<Up>::columns(), K = 32;
-  auto a = tensor(rows_x, dextents<int, 2>{int(inputs), int(M)}, array<int, 2>{1, int(inputs)});
-  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt(
-      stage.w, dextents<int, 2>{int(K), int(N)}, array<int, 2>{1, int(K)});
-  auto b = bt.template slice<K, N>(0, 0);
-  constexpr auto descriptor = matmul2d_descriptor(M, N, K, false, true, false,
-                                                   matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<descriptor, execution_simdgroups<N / 32>> operation;
-  auto accum = operation.template get_destination_cooperative_tensor<decltype(a.template slice<K, M>(0, 0)), decltype(b), float>();
-#pragma unroll
-  for (ushort i = 0; i < accum.get_capacity(); ++i) accum[i] = 0.0f;
-
+  constexpr uint K = 32;
   const ulong base = ulong(col0 + tid) * inputs;
   threadgroup bfloat4 *dst = reinterpret_cast<threadgroup bfloat4 *>(stage.w + tid * K);
   constexpr uint steps = inputs / K;
@@ -2058,31 +2053,116 @@ __attribute__((noinline)) void latent_batch_m(device bfloat *rows_x, device cons
       words = *reinterpret_cast<device const uint4 *>(expert_packed + nbase / 2);
       sc_byte = expert_scales[nbase / 32];
     }
-    auto as = a.template slice<K, M>(int(s * K), 0);
-    operation.run(as, b, accum);
+    multiply(s * K);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if constexpr (!Up) {
     if (tid < row_count) stage.tile_routes[tid] = grouped_routes[start + tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+}
+
+template<bool Up>
+inline void latent_batch_store(device bfloat *out, threadgroup const LatentBatchStage<Up> &stage,
+                               uint start, uint r, uint col, float sum) {
+  const bfloat value = bfloat(sum);
+  if constexpr (Up)
+    out[ulong(start + r) * LATENT_HIDDEN + col] = bfloat(clamped_square(float(value)));
+  else
+    out[ulong(stage.tile_routes[r]) * LATENT_WIDTH + col] = value;
+}
+
+// One simdgroup owns 32 output columns. Each lane accumulates a pair of
+// adjacent columns per 8x8 fragment, in increasing K order, with FP32 sums.
+template<bool Up, ushort M>
+__attribute__((noinline)) void latent_batch_m_apple7_8(
+    device bfloat *rows_x, device const uchar *expert_packed, device const uchar *expert_scales,
+    device const uint *grouped_routes, uint col0, uint start, uint row_count,
+    threadgroup LatentBatchStage<Up> &stage, uint tid, device bfloat *out) {
+  static_assert(sizeof(LatentBatchStage<Up>) <= 16 * 1024, "latent MMA stage");
+  static_assert(M % 8 == 0 && M <= 64, "whole row fragments");
+  constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
+  const sgmatrix::Lane l = sgmatrix::lane_map(tid % 32);
+  const uint first = (tid / 32) * 32 + l.fn;
+  if (!row_count) return;
+  float2 acc[M / 8][4] = {};
+  latent_batch_blocks<Up>(expert_packed, expert_scales, grouped_routes, col0, start, row_count, stage, tid,
+                          [&](uint k) {
+#pragma unroll
+    for (uint d = 0; d < 32; d += 8) {
+      half2 w[4];
+#pragma unroll
+      for (uint c = 0; c < 4; ++c) {
+        const uint i = (first + 8 * c) * 32 + d + l.fm;
+        w[c] = half2(float(stage.w[i]), float(stage.w[i + 32]));
+      }
+#pragma unroll
+      for (uint f = 0; f < M / 8; ++f) {
+        const uint r = min(8 * f + l.fm, row_count - 1u);
+        const auto x = *reinterpret_cast<device const bfloat2 *>(rows_x + r * inputs + k + d + l.fn);
+        const half2 a = half2(float2(x));
+#pragma unroll
+        for (uint c = 0; c < 4; ++c) sgmatrix::mma_acc<half>(acc[f][c], a, w[c]);
+      }
+    }
+  });
+#pragma unroll
+  for (uint f = 0; f < M / 8; ++f) {
+    const uint r = 8 * f + l.fm;
+    if (r >= row_count) continue;
+#pragma unroll
+    for (uint c = 0; c < 4; ++c) {
+      const uint col = col0 + first + 8 * c;
+      latent_batch_store<Up>(out, stage, start, r, col, acc[f][c].x);
+      latent_batch_store<Up>(out, stage, start, r, col + 1, acc[f][c].y);
+    }
+  }
+}
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+template<bool Up, ushort M>
+__attribute__((noinline)) void latent_batch_m(device bfloat *rows_x, device const uchar *expert_packed,
+                                              device const uchar *expert_scales, device const uint *grouped_routes,
+                                              uint col0, uint start, uint row_count,
+                                              threadgroup LatentBatchStage<Up> &stage,
+                                              uint tid, device bfloat *out) {
+  constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
+  constexpr ushort N = LatentBatchStage<Up>::columns(), K = 32;
+  auto a = tensor(rows_x, dextents<int, 2>{int(inputs), int(M)}, array<int, 2>{1, int(inputs)});
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt(
+      stage.w, dextents<int, 2>{int(K), int(N)}, array<int, 2>{1, int(K)});
+  auto b = bt.template slice<K, N>(0, 0);
+  constexpr auto descriptor = matmul2d_descriptor(M, N, K, false, true, false,
+                                                   matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<N / 32>> operation;
+  auto accum = operation.template get_destination_cooperative_tensor<decltype(a.template slice<K, M>(0, 0)), decltype(b), float>();
+#pragma unroll
+  for (ushort i = 0; i < accum.get_capacity(); ++i) accum[i] = 0.0f;
+
+  latent_batch_blocks<Up>(expert_packed, expert_scales, grouped_routes, col0, start, row_count, stage, tid,
+                          [&](uint k) {
+    auto as = a.template slice<K, M>(int(k), 0);
+    operation.run(as, b, accum);
+  });
 #pragma unroll
   for (ushort i = 0; i < accum.get_capacity(); ++i) {
     if (!accum.is_valid_element(i)) continue;
     const auto index = accum.get_multidimensional_index(i);
     const uint r = index[1];
     if (r >= row_count) continue;
-    const bfloat value = bfloat(accum[i]);
-    const uint col = col0 + index[0];
-    if constexpr (Up) {
-      out[ulong(start + r) * outputs + col] = bfloat(clamped_square(float(value)));
-    } else {
-      out[ulong(stage.tile_routes[r]) * outputs + col] = value;
-    }
+    latent_batch_store<Up>(out, stage, start, r, col0 + index[0], accum[i]);
   }
 }
+#endif
 
-#define LATENT_BATCH(name, up) \
+#define LATENT_BATCH_ROWS(project, up) \
+  if (desc.z <= 8u)       project<up, 8>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
+  else if (desc.z <= 16u) project<up, 16>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
+  else if (desc.z <= 32u) project<up, 32>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
+  else if (desc.z <= 48u) project<up, 48>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
+  else                    project<up, 64>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y);
+
+#define LATENT_BATCH(name, up, project) \
 kernel void name(device bfloat *x [[buffer(0)]], device const uchar *weight [[buffer(1)]], \
                  device const uchar *scale [[buffer(2)]], device const uint *grouped_routes [[buffer(3)]], \
                  device const uint4 *tile_descs [[buffer(4)]], device bfloat *y [[buffer(5)]], \
@@ -2097,16 +2177,10 @@ kernel void name(device bfloat *x [[buffer(0)]], device const uchar *weight [[bu
   device const uchar *es = scale + ulong(desc.x) * kScales; \
   device bfloat *rx = x + ulong(desc.y) * inputs; \
   const uint col0 = g.x * LatentBatchStage<up>::columns(); \
-  if (desc.z <= 8u)       latent_batch_m<up, 8>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else if (desc.z <= 16u) latent_batch_m<up, 16>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else if (desc.z <= 32u) latent_batch_m<up, 32>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else if (desc.z <= 48u) latent_batch_m<up, 48>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else                    latent_batch_m<up, 64>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
+  LATENT_BATCH_ROWS(project, up) \
 }
-LATENT_BATCH(latent_expand_batch, true)
-LATENT_BATCH(latent_contract_batch, false)
 
-#define LATENT_BATCH_STREAMED(name, up) \
+#define LATENT_BATCH_STREAMED(name, up, project) \
 kernel void name(device bfloat *x [[buffer(0)]], device const uint *slot_table [[buffer(1)]], \
                  device const uint *grouped_routes [[buffer(2)]], device const uint4 *tile_descs [[buffer(3)]], \
                  device bfloat *y [[buffer(4)]], constant ulong *chunk_addrs [[buffer(5)]], \
@@ -2119,14 +2193,22 @@ kernel void name(device bfloat *x [[buffer(0)]], device const uint *slot_table [
   latent_streamed_ptrs<up>(slot_table, chunk_addrs, desc.x, ep, es); \
   device bfloat *rx = x + ulong(desc.y) * inputs; \
   const uint col0 = g.x * LatentBatchStage<up>::columns(); \
-  if (desc.z <= 8u)       latent_batch_m<up, 8>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else if (desc.z <= 16u) latent_batch_m<up, 16>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else if (desc.z <= 32u) latent_batch_m<up, 32>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else if (desc.z <= 48u) latent_batch_m<up, 48>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else                    latent_batch_m<up, 64>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
+  LATENT_BATCH_ROWS(project, up) \
 }
-LATENT_BATCH_STREAMED(latent_expand_batch_streamed, true)
-LATENT_BATCH_STREAMED(latent_contract_batch_streamed, false)
+
+LATENT_BATCH(latent_expand_batch_apple7_8, true, latent_batch_m_apple7_8)
+LATENT_BATCH(latent_contract_batch_apple7_8, false, latent_batch_m_apple7_8)
+LATENT_BATCH_STREAMED(latent_expand_batch_streamed_apple7_8, true, latent_batch_m_apple7_8)
+LATENT_BATCH_STREAMED(latent_contract_batch_streamed_apple7_8, false, latent_batch_m_apple7_8)
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+LATENT_BATCH(latent_expand_batch, true, latent_batch_m)
+LATENT_BATCH(latent_contract_batch, false, latent_batch_m)
+LATENT_BATCH_STREAMED(latent_expand_batch_streamed, true, latent_batch_m)
+LATENT_BATCH_STREAMED(latent_contract_batch_streamed, false, latent_batch_m)
+#endif
+#undef LATENT_BATCH_STREAMED
+#undef LATENT_BATCH
+#undef LATENT_BATCH_ROWS
 
 // Prediction pairs the next embedding with the preceding target readout.
 // Both halves have their own RMS scale.
