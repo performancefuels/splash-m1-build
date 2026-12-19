@@ -547,18 +547,50 @@ void testStatusVariants(const char *goldenPath) {
 void testFixedMemoryStatus() {
   StatusSample sample;
   sample.memoryGovernor.limitBytes = kGiB;
-  sample.metalMemory.allocatedBytes = kGiB;
+  sample.metalMemory.allocatedBytes = 128 * kMiB;
+  sample.metalMemory.peakAllocatedBytes = 128 * kMiB;
+  sample.metalMemory.deviceCurrentAllocatedBytes = 144 * kMiB;
+  sample.metalMemory.devicePeakAllocatedBytes = 144 * kMiB;
+  sample.memoryGovernor.chargedBytes = 144 * kMiB;
+  ResidentMemoryStart resident{kGiB, 0, 160 * kMiB, {}};
+  ActualMemoryReport actual{.backendAllocatedBytes = 128 * kMiB,
+                            .deviceCurrentAllocatedBytes = 144 * kMiB,
+                            .devicePeakAllocatedBytes = 144 * kMiB,
+                            .backendPeakAllocatedBytes = 128 * kMiB};
+  resident.audit = auditResidentMemory(resident, 128 * kMiB, actual);
+  sample.residentStart = &resident;
   sample.engine.cancelled = 3;
   sample.metrics.prefillInputTokens = 4097;
   const auto status = runtimeStatusJson(sample);
   require(status.find("\"ready\":true") != std::string::npos && status.find("\"cancelled\":3") != std::string::npos &&
-              status.find("\"prefill_input_tokens\":4097") != std::string::npos &&
-              status.find("\"memory_plan\"") == std::string::npos,
+              status.find("\"prefill_input_tokens\":4097") != std::string::npos,
           "fixed-size target did not report real request counters and readiness");
-  sample.metalMemory.allocatedBytes++;
+  require(status.find("\"memory_audit\":{\"scope\":\"resident_startup\",\"valid\":true") != std::string::npos &&
+              status.find("\"memory_plan\":{\"valid\":true") != std::string::npos &&
+              status.find("\"actual_headroom_bytes\":" + std::to_string(880 * kMiB)) != std::string::npos,
+          "fixed-size target omitted its memory audit, plan or measured headroom");
+  auto bad = actual;
+  bad.devicePeakAllocatedBytes = 160 * kMiB;
+  auto rejected = auditResidentMemory(resident, 128 * kMiB, bad);
+  require(rejected.error == MemoryAuditError::DevicePeakDeviation, "resident device peak deviation passed");
+  bad.devicePeakAllocatedBytes = kGiB + 1;
+  rejected = auditResidentMemory(resident, 128 * kMiB, bad);
+  require(rejected.error == MemoryAuditError::HardBudgetExceeded, "resident peak over budget passed");
+  require(auditResidentMemory(resident, 129 * kMiB, actual).error == MemoryAuditError::BackendAccountingMismatch,
+          "resident model larger than its backend passed");
+  require(auditResidentMemory(resident, 128 * kMiB, {}).error == MemoryAuditError::MissingMeasurement,
+          "missing resident measurements passed");
+  resident.initialChargeBytes = kGiB;
+  require(!resident.validPlan() && !auditResidentMemory(resident, 128 * kMiB, actual).valid,
+          "resident admission ignored the initial charge");
+  resident.initialChargeBytes = 0;
+  std::swap(resident.audit, rejected);
+  require(runtimeStatusJson(sample).find("\"ready\":false") != std::string::npos, "failed resident audit was ready");
+  std::swap(resident.audit, rejected);
+  sample.metalMemory.allocatedBytes = kGiB + 1;
   require(runtimeStatusJson(sample).find("\"ready\":false") != std::string::npos,
           "fixed-size target exceeded its memory budget");
-  sample.metalMemory.allocatedBytes--;
+  sample.metalMemory.allocatedBytes = 128 * kMiB;
   sample.memoryGovernor.pressure = MemoryPressure::Critical;
   require(runtimeStatusJson(sample).find("\"ready\":false") != std::string::npos,
           "critical pressure did not stop admission");

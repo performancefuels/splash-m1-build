@@ -76,6 +76,7 @@ struct StatusSample final {
   std::optional<KvSpill> kvSpill;
   // Damage the persistent cache's files showed (disk.damage).
   model::SlotFileDamage cacheDamage{};
+  const ResidentMemoryStart *residentStart = nullptr;
 };
 
 // Single source for /status and native protocol status events.

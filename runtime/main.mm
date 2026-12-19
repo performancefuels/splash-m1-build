@@ -376,6 +376,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       }
       break;
   }
+  ResidentMemoryStart resident{.limitBytes = limit, .initialChargeBytes = charged, .admissionBytes = 0, .audit = {}};
+  const auto initialBuffers = backend.memoryStats().allocatedBytes;
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
   {
     MemoryGovernor::Scope start(governor, claim);
@@ -387,6 +389,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                                 minExperts, expertStreaming.memoryBytes))
             : 0;
     const auto bytes = ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft);
+    resident.admissionBytes = bytes;
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
                                                lanes, quantizeTrunk, expertStreaming, draftDir);
@@ -399,6 +402,10 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       if (!target->growExpertChunk(admit)) break;
     }
   }
+  // Measure the entire group, including any expert chunks grown during load,
+  // before the scheduler allocates anything outside the target.
+  const auto loadedBuffers = backend.memoryStats().allocatedBytes;
+  const auto modelBytes = loadedBuffers > initialBuffers ? loadedBuffers - initialBuffers : 0;
   governor.ledger().close(claim);
   for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
   KvPool pool(*target, target->pageCount());
@@ -413,6 +420,13 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   limits.maxPromptTokens = limits.maxLogicalOutputTokens = context;
   NativeRuntime loop(config.nativeLoop, cache, *target, transport.outputSink(), limits);
   MemoryControl control(governor, backend, loop);
+  const auto memory = backend.memoryStats();
+  resident.audit = auditResidentMemory(resident, modelBytes,
+      {.backendAllocatedBytes = memory.allocatedBytes,
+       .deviceCurrentAllocatedBytes = memory.deviceCurrentAllocatedBytes,
+       .devicePeakAllocatedBytes = memory.devicePeakAllocatedBytes,
+       .backendPeakAllocatedBytes = memory.peakAllocatedBytes});
+  if (!resident.audit.valid) throw UsageError(resident.audit.describe());
   loop.serveStatus([&] {
     const bool healthy = backend.healthy();
     return runtimeStatusJson({.engine = loop.statusSnapshot(),
@@ -427,7 +441,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                               .memoryGovernor = governor.snapshot(),
                               .thermalState = queryThermalState(),
                               .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
-                              .streamedExperts = target->expertStoreStats()});
+                              .streamedExperts = target->expertStoreStats(),
+                              .residentStart = &resident});
   });
   backend.beginServing();
   transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });

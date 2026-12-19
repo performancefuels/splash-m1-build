@@ -76,7 +76,7 @@ struct MemoryAuditResult {
 };
 
 // The audit as /status reports it (memory_audit).
-void writeJson(json::Writer &w, const MemoryAuditResult &audit);
+void writeJson(json::Writer &w, const MemoryAuditResult &audit, std::string_view scope = "startup_warmup");
 
 inline constexpr uint32_t kMaximumDevicePeakDeviationBasisPoints = 500;
 
@@ -84,5 +84,21 @@ inline constexpr uint32_t kMaximumDevicePeakDeviationBasisPoints = 500;
 // process-wide peak against the immutable plan.
 [[nodiscard]] MemoryAuditResult auditActualMemory(
     const EngineMemoryPlan &plan, ActualMemoryReport actual);
+
+// A resident target owns one allocation group (weights, state, KV and
+// workspaces). Its admission estimate is not a paged model's category plan.
+struct ResidentMemoryStart {
+    uint64_t limitBytes;
+    uint64_t initialChargeBytes;
+    uint64_t admissionBytes;
+    MemoryAuditResult audit;
+
+    [[nodiscard]] bool validPlan() const noexcept {
+        return admissionBytes && initialChargeBytes < limitBytes && admissionBytes <= limitBytes - initialChargeBytes;
+    }
+};
+
+[[nodiscard]] MemoryAuditResult auditResidentMemory(const ResidentMemoryStart &start,
+                                                    uint64_t modelBytes, ActualMemoryReport actual);
 
 }  // namespace splash::engine

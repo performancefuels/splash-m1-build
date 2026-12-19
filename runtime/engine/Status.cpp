@@ -790,7 +790,9 @@ std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *sta
   // Warning pressure sheds cache but permits serving; only the governor's
   // critical verdict makes host pressure a readiness failure.
   const bool hostSafe = memoryGovernor.pressure != MemoryPressure::Critical;
+  const auto *resident = sample.residentStart;
   const bool ready = sample.metalHealthy && hostSafe &&
+                     (!resident || (resident->validPlan() && resident->audit.valid)) &&
                      currentBytes <= (plan ? plan->hardBudgetBytes : memoryGovernor.limitBytes);
 
   json::Writer w;
@@ -825,6 +827,17 @@ std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *sta
     if (start) {
       writeIdentity(w.key("identity"), start->cacheIdentity);
       writeJson(w.key("memory_plan"), start->plan);
+    } else if (resident) {
+      w.object("memory_plan", [&] {
+        w.field("valid", resident->validPlan()).field("layout", "resident");
+        w.object("budget", [&] {
+          w.field("hard_budget_bytes", resident->limitBytes)
+              .field("initial_charge_bytes", resident->initialChargeBytes)
+              .field("admission_bytes", resident->admissionBytes)
+              .field("pipeline_reserve_bytes", model::kPipelineReserveBytes)
+              .field("runtime_overhead_reserve_bytes", model::kRuntimeOverheadReserveBytes);
+        });
+      });
     }
     w.object("memory_actual", [&] {
       w.field("allocated_bytes", metalMemory.allocatedBytes)
@@ -834,6 +847,7 @@ std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *sta
     w.key("memory_governor");
     writeMemoryGovernor(w, memoryGovernor);
     if (start) writeJson(w.key("memory_audit"), start->memoryAudit);
+    else if (resident) writeJson(w.key("memory_audit"), resident->audit, "resident_startup");
     w.key("weights");
     writeWeights(w, sample.weights);
     w.key("streamed_table");
