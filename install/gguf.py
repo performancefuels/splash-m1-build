@@ -344,7 +344,9 @@ def tekken_files(metadata):
                 }
             )
     except KeyError as error:
-        raise ModelError("GGUF Tekken token is not valid GPT-2 byte-level BPE") from error
+        raise ModelError(
+            "GGUF Tekken token is not valid GPT-2 byte-level BPE"
+        ) from error
     tekken = {
         "config": {
             "pattern": TEKKEN_NUM3_PATTERN,

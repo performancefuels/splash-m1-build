@@ -159,9 +159,7 @@ def _prepare(target, draft, mmproj, lora, language_only, models_root):
             files |= upstream.draft_files(repo, inspected)
         else:
             if lora:
-                raise ModelError(
-                    "a model with its own predictor takes no LoRA adapter"
-                )
+                raise ModelError("a model with its own predictor takes no LoRA adapter")
             if draft:
                 repo = hub.Repository.local_directory(draft)
                 files |= upstream.draft_files(repo, inspected)
@@ -231,9 +229,7 @@ def _from_installation(args):
         record["target_format"] == "mistral"
         or (family is not None and family.draft_repo is None)
     ) and args.lora:
-        raise ModelError(
-            "a model with its own predictor takes no LoRA adapter"
-        )
+        raise ModelError("a model with its own predictor takes no LoRA adapter")
     selected = {
         name: entry
         for name, entry in record["files"].items()

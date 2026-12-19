@@ -109,12 +109,16 @@ inline void gemm(device const bfloat *input, device const bfloat *weights,
 }
 
 // Non-causal flash attention of 64 query rows of one head, as
-// dense_attention: eight simdgroups of eight rows, keys in blocks of 32
+// dense_attention: eight simdgroups of eight rows, keys in blocks of 32 (16 for Pixtral)
 // staged in threadgroup memory as fp32. S^T = K Q^T leaves each lane's scores
 // in the fragment layout PV = V^T P^T takes as its B operand, so the online
 // softmax runs in registers; P is rounded to bf16 as the MPP kernel rounds
 // its probabilities, and the row sums keep the unrounded exponents.
-constexpr constant uint kRows = SPLASH_DENSE_ATTENTION_MMA_ROWS, kKeys = 32;
+constexpr constant uint kRows = SPLASH_DENSE_ATTENTION_MMA_ROWS;
+// For Pixtral, two 16 x 128 FP32 stages fill 16 KiB exactly; the 32-key
+// padded layout would exceed the device's 32 KiB threadgroup limit.
+constexpr uint keys_per_block(uint dim) { return dim == 128 ? 16 : 32; }
+constexpr uint key_stride(uint dim) { return splash_dense_attention_padded(dim) + (dim == 128 ? 0 : 4); }
 constexpr constant uint kThreads = SPLASH_DENSE_ATTENTION_MMA_THREADS;
 static_assert(kThreads / 32 * 8 == kRows, "eight rows per simdgroup");
 template <uint kHeadDim>
@@ -123,7 +127,7 @@ inline void attention(device const bfloat *queries, device const bfloat *keys,
                       constant DenseAttentionParams &p, uint2 tg, uint sg, uint lane,
                       threadgroup float *stage_k, threadgroup float *stage_v) {
   constexpr uint kQkDim = splash_dense_attention_padded(kHeadDim);
-  constexpr uint kKeyStride = kQkDim + 4; // bank-spread rows
+  constexpr uint kKeys = keys_per_block(kHeadDim), kKeyStride = key_stride(kHeadDim);
   // The two rows of a dimension PV takes are interleaved as one float2.
   constexpr uint kPairStride = 2 * kHeadDim;
   // Each staging run holds eight bf16 from one row. The host checks the
@@ -290,8 +294,9 @@ kernel void dense_attention_mma(device bfloat *queries [[buffer(0)]],
                                  uint2 tg [[threadgroup_position_in_grid]],
                                  uint sg [[simdgroup_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]]) {
-  alignas(16) threadgroup float stage_k[vision_mma::kKeys * (splash_dense_attention_padded(Dimensions) + 4)];
-  alignas(16) threadgroup float stage_v[vision_mma::kKeys * Dimensions];
+  constexpr uint keysPerBlock = vision_mma::keys_per_block(Dimensions);
+  alignas(16) threadgroup float stage_k[keysPerBlock * vision_mma::key_stride(Dimensions)];
+  alignas(16) threadgroup float stage_v[keysPerBlock * Dimensions];
   vision_mma::attention<Dimensions>(queries, keys, values, output, params, tg, sg, lane, stage_k, stage_v);
 }
 
@@ -299,3 +304,4 @@ using DenseAttentionKernel = void(device bfloat *, device bfloat *, device bfloa
                                   constant DenseAttentionParams &, uint2, uint, uint);
 template [[host_name("dense_attention_mma_64")]] kernel DenseAttentionKernel dense_attention_mma<64>;
 template [[host_name("dense_attention_mma_72")]] kernel DenseAttentionKernel dense_attention_mma<72>;
+template [[host_name("dense_attention_mma_128")]] kernel DenseAttentionKernel dense_attention_mma<128>;

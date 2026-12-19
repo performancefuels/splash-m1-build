@@ -2188,7 +2188,7 @@ struct NemoChonk::Impl final {
       if (rows > 0) {
         const uint32_t startPos = L.used - rows;
         ops::RoPE::addDraftRangeTables(graph, dflashInvFreq, dflashPrefill.ropeCos, dflashPrefill.ropeSin, rows,
-                                       startPos, ExecutionLimits::prefillTokenBudget);
+                                       startPos, ExecutionLimits::prefillTokenBudget, dflashPlans->calibration().simdgroupMma);
         dflash->addContextRebuild(graph, dflashPrefill, L.draftWindow->buffer(), L.draftRing->layers(), rows, startPos);
       }
       L.needsDraftRebuild = false;
@@ -2212,7 +2212,7 @@ struct NemoChonk::Impl final {
     if (totalPending > 0) {
       ops::RoPE::addTables(graph, {}, dflashContextPositions, {}, dflashInvFreq, {}, {}, dflashPrefill.ropeCos,
                            dflashPrefill.ropeSin, {.target_rows = 0, .draft_rows = totalPending, .target_scale = 1.0f},
-                           ExecutionLimits::prefillTokenBudget);
+                           ExecutionLimits::prefillTokenBudget, dflashPlans->calibration().simdgroupMma);
       DFlashPrefillBuffers preBufs = dflashPrefill;
       preBufs.capturedTargetHidden = dflashPendingBuf;
       dflash->addContextPrefill(graph, preBufs, totalPending, spans, {});
@@ -2360,7 +2360,7 @@ struct NemoChonk::Impl final {
       ops::RoPE::addTables(graph, {}, dflashDraftPositions, {}, dflashInvFreq, {}, {}, dflashDecode.ropeCos,
                            dflashDecode.ropeSin,
                            {.target_rows = 0, .draft_rows = P * SPLASH_TARGET_VERIFY_ROWS, .target_scale = 1.0f},
-                           numLanes * SPLASH_TARGET_VERIFY_ROWS);
+                           numLanes * SPLASH_TARGET_VERIFY_ROWS, dflashPlans->calibration().simdgroupMma);
       ops::Embedding::add(graph, dflashInputTokens,
                           ops::EmbeddingWeights(vocabulary, WIDE_WIDTH, {weights.embedding, GGUF_FMT_BF16}),
                           dflashDecode.hidden[0], P * SPLASH_DRAFT_QUERY_ROWS);
@@ -2717,7 +2717,7 @@ struct NemoChonk::Impl final {
           const uint32_t startPos = L.used + skip;
           const uint64_t srcOffset = uint64_t{srcRow} * tapRowBytes;
           ops::RoPE::addDraftRangeTables(graph, dflashInvFreq, dflashPrefill.ropeCos, dflashPrefill.ropeSin, need,
-                                         startPos, ExecutionLimits::prefillTokenBudget);
+                                         startPos, ExecutionLimits::prefillTokenBudget, dflashPlans->calibration().simdgroupMma);
           DFlashPrefillBuffers preBufs = dflashPrefill;
           preBufs.capturedTargetHidden =
               backend.view(capturedHiddenBuf, srcOffset, capturedHiddenBuf.sizeBytes() - srcOffset);

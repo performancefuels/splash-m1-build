@@ -172,7 +172,10 @@ class TekkenTest(unittest.TestCase):
         policy = tool_policy({"weather": dict(type="object")})
         for streaming in (False, True):
             projector = StreamingToolCallProjector(
-                policy, "0123456789abcdef", syntax=TEKKEN.call_syntax, streaming=streaming
+                policy,
+                "0123456789abcdef",
+                syntax=TEKKEN.call_syntax,
+                streaming=streaming,
             )
             events = put(projector, text, 1)
             _, calls, owed = projector.finish(False)
