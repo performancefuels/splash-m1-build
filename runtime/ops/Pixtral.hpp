@@ -19,7 +19,9 @@ struct PixtralWeights final {
 class Pixtral final : public ImageEncoder {
 public:
   static constexpr uint32_t patch = 14, maxSide = 110, hidden = 2048, intermediate = 6144, output = 3072;
-  Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t maximumPatches);
+  // A borrowed shared workspace must be idle until the image command completes.
+  Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t maximumPatches,
+          const metal::MetalBuffer &scratch = {});
   uint32_t maximumPatches() const noexcept override { return patches_; }
   uint64_t arenaBytes() const noexcept override { return bytes_; }
   void encode(metal::CommandGraph &graph, ImageGrid grid, const metal::MetalBuffer &pixels,

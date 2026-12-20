@@ -164,6 +164,11 @@ public:
   void gatherRows(metal::CommandGraph &graph, const metal::MetalBuffer &src, const metal::MetalBuffer &indices,
                   const metal::MetalBuffer &dst, uint32_t count) const;
 
+  // Between text commands only. Keep the tiled projections' zero guard rows private.
+  [[nodiscard]] metal::MetalBuffer idleScratch() const {
+    return expertHidden_.view(0, uint64_t{capacity_} * LATENT_ROUTES * LATENT_HIDDEN * 2);
+  }
+
   metal::MetalBuffer prediction;
 
   metal::MetalBuffer streams, input, shortcut, update, pages;

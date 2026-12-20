@@ -1790,7 +1790,10 @@ struct NemoChonk::Impl final {
       Loader(*source, nullptr).load(hasExternalDraft);
       if (imagePatches) {
         Loader(*source, nullptr).vision();
-        encoder = std::make_unique<ops::Pixtral>(backend, Loader(*source, &storage).vision(), imagePatches);
+        // prepareImages waits for each image and stores its embeddings separately.
+        // Only a single lane guarantees no other text command is using the arena.
+        const auto scratch = numLanes == 1 && expertStreaming.memoryBytes ? text.idleScratch() : MetalBuffer{};
+        encoder = std::make_unique<ops::Pixtral>(backend, Loader(*source, &storage).vision(), imagePatches, scratch);
       }
       if (expertStreaming.memoryBytes > 0) {
         std::vector<std::vector<LatentExpertSource>> streamSources;

@@ -13,18 +13,26 @@ namespace splash::ops {
 using metal::CommandGraph;
 using metal::MetalBuffer;
 
-Pixtral::Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t maximumPatches)
+Pixtral::Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t maximumPatches,
+                 const MetalBuffer &scratch)
     : linear_(backend.capabilities()), attention_(backend.capabilities()), weights_(std::move(weights)),
       patches_(std::min(maximumPatches, maxSide * maxSide)) {
   if (patches_ < 4) throw std::invalid_argument("Pixtral requires a complete 2x2 grid");
+  zeros_ = backend.allocateBuffer(intermediate * 2, metal::BufferStorage::Shared, "Pixtral bias");
+  std::fill_n(static_cast<uint16_t *>(zeros_.contents()), intermediate, 0);
+  bytes_ = zeros_.allocatedBytes();
+  uint64_t offset = 0;
   const auto buffer = [&](uint64_t values) {
+    if (values * 2 <= scratch.sizeBytes() - offset) {
+      auto view = backend.view(scratch, offset, values * 2);
+      offset += values * 2;
+      return view;
+    }
     auto b = backend.allocateBuffer(values * 2, metal::BufferStorage::Shared, "Pixtral scratch");
     bytes_ += b.allocatedBytes();
     return b;
   };
   const auto padded = DenseAttention::paddedKeys(patches_);
-  zeros_ = buffer(intermediate);
-  std::fill_n(static_cast<uint16_t *>(zeros_.contents()), intermediate, 0);
   residual_ = buffer(padded * hidden);
   norm_ = buffer(padded * hidden);
   q_ = buffer(padded * hidden);
@@ -44,6 +52,10 @@ void Pixtral::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffer &pix
   requireBytes(pixels, grid.pixelBytes(patch), "Pixtral pixels");
   requireBytes(embeddings, merged * output * 2, "Pixtral embeddings");
   requireBytes(w.patches, hidden * 588 * 2, "Pixtral convolution");
+  // Attention masks padded keys but still multiplies their values by zero.
+  // Text scratch can contain NaNs, so clear the tail before the first block.
+  std::fill_n(static_cast<uint16_t *>(v_.contents()) + rows * hidden,
+              (DenseAttention::paddedKeys(rows) - rows) * hidden, uint16_t{});
   auto norm = [&](MetalBuffer input, MetalBuffer scale, MetalBuffer out) {
     requireBytes(scale, hidden * 2, "Pixtral RMS scale");
     graph.add("pixtral_norm", {input, scale, out}, {rows, 1, 1});

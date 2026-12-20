@@ -8,6 +8,7 @@
 #include "model/ResidentDecoder.hpp"
 #include "model/WeightSource.hpp"
 #include "ops/HybridText.hpp"
+#include "ops/Pixtral.hpp"
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
@@ -1893,6 +1894,31 @@ int main(int argc, char **argv) {
       const auto used = backend.memoryStats().allocatedBytes - before;
       require(used <= (1536ULL << 20), "wide Nano scratch no longer fits 1.5 GiB");
       std::cout << "wide workspace " << (used >> 20) << " MiB\n";
+      // A single lane finishes the image before text prefill. The maximum
+      // vision grid must fit alongside text without another half-GiB arena.
+      using splash::ops::Pixtral;
+      const auto weights = zeros(backend, 4 * Pixtral::hidden * Pixtral::hidden * 2);
+      splash::ops::PixtralWeights vision{weights, weights, {}, weights, weights, weights, weights};
+      vision.blocks.fill({weights, weights, weights, weights, weights, weights, weights, weights, weights});
+      const auto allocated = backend.memoryStats().allocatedBytes;
+      const auto scratch = wide.idleScratch();
+      require(scratch.sizeBytes() <= 640ULL << 20, "vision can overwrite the tiled expert guards");
+      Pixtral encoder(backend, std::move(vision), Pixtral::maxSide * Pixtral::maxSide, scratch);
+      const auto extra = backend.memoryStats().allocatedBytes - allocated;
+      require(extra == encoder.arenaBytes(), "incorrect Pixtral arena charge");
+      require(used + extra <= (1536ULL << 20), "single-lane text plus vision exceeds 1.5 GiB");
+      // A 2x2 grid leaves a partial attention tile. Stale non-finite
+      // scratch must not enter the value reduction through the padding.
+      const splash::ops::ImageGrid grid{2, 2};
+      const auto pixels = zeros(backend, grid.pixelBytes(Pixtral::patch));
+      const auto embedding = sharedBuffer(backend, Pixtral::output * 2);
+      std::fill_n(bits(embedding), Pixtral::output, uint16_t{0x7fc0});
+      std::fill_n(bits(scratch), scratch.sizeBytes() / 2, uint16_t{0x7fc0});
+      CommandGraph graph;
+      encoder.encode(graph, grid, pixels, embedding);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      for (uint32_t i = 0; i < Pixtral::output; ++i)
+        require(widenBfloat16(bits(embedding)[i]) == 0.0F, "Pixtral read stale padding");
     }
     pagedAttention(backend);
     groupedExperts(backend);
