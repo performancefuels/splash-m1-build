@@ -203,6 +203,19 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   // the vision tower's, the draft's and the LoRA adapter's here, the target's
   // by its loader.
   const auto vision = planVisionLoader(root, result.descriptor);
+  const bool onDemandVision = options.releaseVisionWeights && options.expertMemoryBytes > 0 && vision != nullptr;
+  if (onDemandVision) {
+    auto visionImages = std::make_shared<WeightImages>(backend, result.descriptor.sourceIdentity);
+    result.vision = loadVisionWeights(backend, *visionImages, vision.get());
+    // The tower's pipelines, while its weights hold memory: the start's
+    // warmup, which creates a resident tower's, cannot bind these once
+    // released (Runtime::warmupPrefill).
+    ops::ImageEncoder::preparePipelines(backend, result.vision.tensors);
+    visionImages->release();
+    result.vision.images = std::move(visionImages);
+    result.vision.actualAllocatedBytes = 0;
+    backend.restartPeaks();
+  }
   std::optional<DraftCheckpointLoader> draft;
   if (result.descriptor.draft.dflash())
     draft.emplace(backend, images, root / "draft", result.descriptor.draft);
@@ -232,7 +245,8 @@ LoadedModel loadModel(metal::MetalBackend &backend,
     result.draft.files = result.dspark->files;
     result.draft.actualAllocatedBytes = metal::allocationDelta(before, backend.memoryStats().allocatedBytes);
   }
-  result.vision = loadVisionWeights(backend, images, vision.get());
+  if (!onDemandVision)
+    result.vision = loadVisionWeights(backend, images, vision.get());
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),
                                         result.targetFiles().end());

@@ -1037,6 +1037,7 @@ def main_args(**overrides):
             "ple_memory": None,
             "ple_file_cache": "auto",
             "expert_memory": None,
+            "expert_floor": None,
             "sparse_kv_memory": None,
             "weights": "original",
             "kv_format": "int8",

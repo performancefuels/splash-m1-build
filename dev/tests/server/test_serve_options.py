@@ -225,6 +225,19 @@ OPTIONS = {
         },
         ("0", "bad", "-2G"),
     ),
+    "--expert-floor": (
+        values(
+            "--expert-floor",
+            {"auto": None, "AUTO": None, "512M": 512 * 1024**2, "12G": 12 * 1024**3},
+            (),
+        )[0]
+        + [(["--expert-floor=12G", "--expert-memory=16G"], 12 * 1024**3)],
+        [
+            ["--expert-floor=12G", "--expert-memory=off"],
+            ["--expert-floor=20G", "--expert-memory=16G"],
+            *values("--expert-floor", {}, ("0", "off", "bad", "-2G"))[1],
+        ],
+    ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
         {"auto": None, "AUTO": None, "1200M": 1200 * 1024**2},

@@ -309,6 +309,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/EngineMemory.cpp \
 	runtime/engine/PassCommand.cpp \
 	runtime/engine/WeightResidency.cpp \
+	runtime/HostMemory.cpp \
 	runtime/engine/MemoryGovernor.cpp \
 	runtime/engine/MemoryLedger.cpp \
 	runtime/engine/MemoryControl.cpp \

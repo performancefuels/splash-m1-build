@@ -62,6 +62,7 @@ struct ModelLoadOptions final {
   // Reuse the sizing pass's snapshot (including an absent sidecar); without
   // that pass a direct Inkling load discovers the adapter itself.
   std::optional<Inkling2LoopAdapter> adapter = {};
+  bool releaseVisionWeights = false;
 };
 
 struct LoadedModel final {
@@ -157,6 +158,7 @@ struct RuntimeContext final {
   // Whether its context may reach sharded selection, as its start's plan
   // holds it (QwenTargetGeometry::shardedSelection).
   bool shardedSelection = true;
+  metal::AllocationAdmission admission = metal::admittedWithin;
 };
 
 // What the step costs a start's decode warmups measure follow

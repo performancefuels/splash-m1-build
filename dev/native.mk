@@ -466,13 +466,16 @@ $(TEST_DRAFT_CONTEXT_PLAN_TEST): runtime/model/DraftContextPlan.cpp \
 		dev/benchmarks/PrefillWork.hpp \
 		dev/tests/engine/draft_context_plan_test.cpp
 $(TEST_METRICS_TEST): $(BACKEND_CONTROL_SOURCES) \
+		runtime/HostMemory.cpp \
 		runtime/engine/MemoryGovernor.cpp runtime/engine/MemoryLedger.cpp \
 		dev/tests/engine/runtime_metrics_test.cpp
 $(TEST_MEMORY_GOVERNOR_TEST): runtime/metal/DeviceCapabilities.cpp \
+		runtime/HostMemory.cpp \
 		runtime/engine/MemoryPlan.cpp runtime/engine/MemoryGovernor.cpp \
 		runtime/engine/MemoryLedger.cpp \
 		dev/tests/engine/memory_governor_test.cpp
 $(TEST_MEMORY_LEDGER) $(TEST_MEMORY_LEDGER_ASAN): runtime/metal/DeviceCapabilities.cpp \
+		runtime/HostMemory.cpp \
 		runtime/engine/MemoryPlan.cpp runtime/engine/MemoryGovernor.cpp runtime/engine/MemoryLedger.cpp \
 		dev/tests/engine/memory_ledger_test.cpp
 $(TEST_Q8_CPU_TEST): dev/tests/engine/q8_paged_kv_test.cc
@@ -1088,6 +1091,7 @@ $(TEST_PROTOCOL_TEST) $(TEST_PROTOCOL_ASAN) $(TEST_PROTOCOL_TSAN): \
 		dev/tests/engine/protocol_test.cpp
 $(TEST_ENGINE_TEST) $(TEST_ENGINE_ASAN) $(TEST_ENGINE_TSAN): \
 		$(BACKEND_CONTROL_SOURCES) \
+		runtime/HostMemory.cpp \
 		runtime/engine/MemoryGovernor.cpp \
 		runtime/engine/MemoryLedger.cpp runtime/model/SlotFile.cpp \
 		dev/benchmarks/PrefillWork.hpp \
@@ -1104,20 +1108,24 @@ $(TEST_MODEL_BOUNDARY_TEST) $(TEST_MODEL_BOUNDARY_ASAN) $(TEST_MODEL_BOUNDARY_TS
 $(TEST_WEIGHT_RESIDENCY): runtime/engine/WeightResidency.cpp dev/tests/engine/weight_residency_test.cpp
 $(TEST_FAKE_MEMORY) $(TEST_FAKE_MEMORY_ASAN) $(TEST_FAKE_MEMORY_TSAN): \
 		$(NATIVE_RUNTIME_SOURCES) \
+		runtime/HostMemory.cpp \
 		runtime/engine/MemoryGovernor.cpp runtime/engine/MemoryControl.cpp runtime/engine/MemoryLedger.cpp \
 		dev/tests/engine/ProtocolPeer.cpp dev/tests/engine/fake_memory_test.cpp
 $(TEST_TIMING_PROFILE) $(TEST_TIMING_PROFILE_ASAN) $(TEST_TIMING_PROFILE_TSAN): \
 		$(BACKEND_CONTROL_SOURCES) \
+		runtime/HostMemory.cpp \
 		runtime/engine/MemoryGovernor.cpp runtime/engine/MemoryLedger.cpp \
 		dev/tests/engine/TimingProfile.cpp dev/tests/engine/timing_profile_test.cpp
 $(TEST_FD_TRANSPORT_TEST) $(TEST_FD_TRANSPORT_ASAN) $(TEST_FD_TRANSPORT_TSAN): \
 		$(NATIVE_RUNTIME_SOURCES) \
+		runtime/HostMemory.cpp \
 		runtime/engine/MemoryGovernor.cpp runtime/engine/MemoryLedger.cpp \
 		runtime/engine/FdTransport.cpp dev/tests/engine/metal_stand_in.cpp \
 		dev/tests/engine/ProtocolPeer.cpp \
 		dev/tests/engine/native_fd_transport_test.cpp
 $(TEST_NATIVE_LOOP_TEST) $(TEST_NATIVE_LOOP_ASAN) $(TEST_NATIVE_LOOP_TSAN): \
 		$(NATIVE_RUNTIME_SOURCES) \
+		runtime/HostMemory.cpp \
 		runtime/engine/MemoryGovernor.cpp runtime/engine/MemoryControl.cpp \
 		runtime/engine/MemoryLedger.cpp \
 		dev/tests/engine/ProtocolPeer.cpp \
@@ -1125,6 +1133,7 @@ $(TEST_NATIVE_LOOP_TEST) $(TEST_NATIVE_LOOP_ASAN) $(TEST_NATIVE_LOOP_TSAN): \
 		dev/tests/engine/native_loop_memory_test.cpp dev/tests/engine/native_loop_test_main.cpp
 $(TEST_ENGINE_SIM) $(TEST_ENGINE_SIM_ASAN) $(TEST_ENGINE_SIM_TSAN): \
 		$(NATIVE_RUNTIME_SOURCES) \
+		runtime/HostMemory.cpp \
 		runtime/engine/MemoryGovernor.cpp runtime/engine/MemoryControl.cpp \
 		runtime/engine/MemoryLedger.cpp \
 		dev/tests/engine/ProtocolPeer.cpp dev/tests/engine/TimingProfile.cpp \

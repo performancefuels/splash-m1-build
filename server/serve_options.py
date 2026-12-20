@@ -224,6 +224,10 @@ def parse_expert_memory(value):
     return _memory_size(value, "16G", ("off",))
 
 
+def parse_expert_floor(value):
+    return _memory_size(value, "12G", ())
+
+
 def parse_sparse_kv_memory(value):
     return _memory_size(value, "1200M", ())
 
@@ -819,6 +823,20 @@ SERVE_OPTIONS = (
             "see streamed experts)",
         ),
         engine=EngineArgument("--expert-memory"),
+        needs="experts",
+    ),
+    ServeOption(
+        "--expert-floor",
+        "memory",
+        dict(
+            type=parse_expert_floor,
+            default=None,
+            metavar="SIZE",
+            help="minimum RAM floor the routed-experts store keeps under memory "
+            "pressure when streaming, e.g. 12G, growing toward --expert-memory "
+            "as host headroom allows (default: auto)",
+        ),
+        engine=EngineArgument("--expert-floor"),
         needs="experts",
     ),
     ServeOption(
@@ -1443,6 +1461,15 @@ def check_serve_arguments(parser, args):
             "the effort of requests that set none, and --reasoning-effort "
             "(SPLASH_REASONING_EFFORT) leaves none: it sets every request's"
         )
+
+    if args.expert_floor is not None and args.expert_memory == "off":
+        parser.error("--expert-floor cannot be used with --expert-memory off")
+    if (
+        args.expert_floor is not None
+        and isinstance(args.expert_memory, int)
+        and args.expert_floor > args.expert_memory
+    ):
+        parser.error("--expert-floor cannot exceed --expert-memory")
 
 
 def serve_argv(args):
