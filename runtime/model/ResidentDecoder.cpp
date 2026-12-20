@@ -186,9 +186,10 @@ struct ResidentDecoder::Sequence final {
       // one draft so the acceptance estimate can recover after a miss.
       return 0;
     } else if (smallExpertCache) {
-      // Verifying a rejected row still streams its experts. With under a
-      // quarter resident, reserve deeper speculation for predictable spans.
-      cap = mtpAcceptEma >= 0.75 ? 3u : (mtpAcceptEma >= 0.60 ? 2u : 1u);
+      // A rejected row still streams its experts. Budget half a base step
+      // per extra row when <25% fit. Comparing (1+p+...+p^k)/(1+k/2)
+      // for depths 1, 2 and 3 gives break-even probabilities near .77 and .87.
+      cap = mtpAcceptEma >= 0.87 ? 3u : (mtpAcceptEma >= 0.77 ? 2u : 1u);
     } else if (sampling.temperature > 0.0) {
       cap = mtpAcceptEma >= 0.65 ? 3u : (mtpAcceptEma >= 0.30 ? 2u : 1u);
     } else {
