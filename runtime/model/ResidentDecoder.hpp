@@ -74,6 +74,7 @@ private:
   uint32_t commandRows_;
   uint32_t pages_;
   uint32_t maxCachedStates_;
+  bool smallExpertCache_;
   std::shared_ptr<std::atomic<uint32_t>> liveStates_;
   bool allocated_ = false;
   NemoChonk model_;

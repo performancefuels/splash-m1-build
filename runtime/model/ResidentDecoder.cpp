@@ -132,7 +132,7 @@ struct ResidentDecoder::Sequence final {
   // Past the sparse key limit, each target step also pays for selection.
   bool longContext() const { return prefill + generated > SPARSE_KEYS; }
 
-  uint32_t targetProposals(uint32_t activeLanes, bool externalDraft = false) {
+  uint32_t targetProposals(uint32_t activeLanes, bool externalDraft, bool smallExpertCache) {
     if (limit <= generated) return 0;
     const uint32_t remaining = limit - generated;
     if (externalDraft) {
@@ -185,6 +185,10 @@ struct ResidentDecoder::Sequence final {
       // Short requests favor fewer expert reads. For long contexts keep
       // one draft so the acceptance estimate can recover after a miss.
       return 0;
+    } else if (smallExpertCache) {
+      // Verifying a rejected row still streams its experts. With under a
+      // quarter resident, reserve deeper speculation for predictable spans.
+      cap = mtpAcceptEma >= 0.75 ? 3u : (mtpAcceptEma >= 0.60 ? 2u : 1u);
     } else if (sampling.temperature > 0.0) {
       cap = mtpAcceptEma >= 0.65 ? 3u : (mtpAcceptEma >= 0.30 ? 2u : 1u);
     } else {
@@ -546,6 +550,9 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
       commandRows_(std::clamp(context, 32u, expertStreaming.memoryBytes ? kStreamedRows : kRows)),
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
+      smallExpertCache_(lanes == 1 && expertStreaming.memoryBytes &&
+                        expertStreaming.memoryBytes < totalExpertMemoryBytes() / 4 &&
+                        backend.capabilities().isApple7Or8()),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
       model_(backend, directory, context, commandRows_, imagePatches, lanes, quantizeTrunk, expertStreaming,
              std::move(draftDirectory)),
@@ -860,8 +867,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     const uint32_t pageCap = std::min<uint32_t>(
         static_cast<uint32_t>(item.pageTable.size()) * kv::kPageTokens, model_.context());
     const uint32_t room = pageCap > usedNow + 1 ? (pageCap - usedNow - 1) : 0u;
-    uint32_t count =
-        (externalDraft || model_.hasPredictor()) ? std::min(s.targetProposals(activeLanes, externalDraft), room) : 0u;
+    uint32_t count = (externalDraft || model_.hasPredictor())
+                         ? std::min(s.targetProposals(activeLanes, externalDraft, smallExpertCache_), room)
+                         : 0u;
     uint32_t extCount = 0;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupToks{};
     std::span<const uint32_t> submitTokens = result.outputTokens;
