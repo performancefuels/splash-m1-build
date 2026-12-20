@@ -93,6 +93,10 @@ public:
   // Ends the write of the last image it took back, then takes back the next
   // and starts writing it on a thread of its own.
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override;
+  // Synchronous CPU writers only. Admit a released tower and the caller's
+  // image buffers together. The caller finishes every command before returning.
+  [[nodiscard]] metal::AllocationResult withTemporaryBuffers(const metal::AllocationAdmission &admit,
+                                                             uint64_t extraBytes, const std::function<void()> &use);
   [[nodiscard]] bool writing() const noexcept override;
   // The writes restore() starts from then on call `notifier` on their thread
   // as they end.

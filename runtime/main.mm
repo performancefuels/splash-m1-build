@@ -376,6 +376,17 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       }
       break;
   }
+  // The single-lane native tower is idle throughout text generation. Make
+  // 3 GiB of the explicit cache cap reclaimable before its BF16 image pass.
+  // The governor still admits the complete pass and controls every regrowth.
+  if (resources.expertMemory.mode == StreamedSetting::Mode::Size && expertStreaming.memoryBytes &&
+      core.maxImagePatches && lanes == 1 && device.isApple7Or8() &&
+      std::filesystem::is_regular_file(resources.modelRoot / "target" / "params.json")) {
+    constexpr uint64_t loan = 3ULL << 30;
+    const auto cap = expertStreaming.memoryBytes;
+    expertStreaming.floorBytes = std::max(minExperts, cap - std::min(cap, loan));
+    expertStreaming.visionAdmission = admit;
+  }
   ResidentMemoryStart resident{.limitBytes = limit, .initialChargeBytes = charged, .admissionBytes = 0, .audit = {}};
   const auto initialBuffers = backend.memoryStats().allocatedBytes;
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});

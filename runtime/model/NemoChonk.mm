@@ -1,5 +1,6 @@
 #include "model/NemoChonk.hpp"
 
+#include "Checked.hpp"
 #include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Sampling.h"
@@ -1744,6 +1745,9 @@ struct NemoChonk::Impl final {
     MetalBuffer pendingContextHidden;
   };
 
+  std::optional<WeightImages> visionWeights;
+  metal::AllocationAdmission visionAdmission;
+  void encodeImages(const ModelRequest &request, uint32_t laneIndex);
   std::unique_ptr<ops::Pixtral> encoder;
   std::vector<Lane> lanes;
   std::vector<ops::SparseHistory> history;
@@ -1793,7 +1797,14 @@ struct NemoChonk::Impl final {
         // prepareImages waits for each image and stores its embeddings separately.
         // Only a single lane guarantees no other text command is using the arena.
         const auto scratch = numLanes == 1 && expertStreaming.memoryBytes ? text.idleScratch() : MetalBuffer{};
-        encoder = std::make_unique<ops::Pixtral>(backend, Loader(*source, &storage).vision(), imagePatches, scratch);
+        if (numLanes == 1 && expertStreaming.memoryBytes && expertStreaming.visionAdmission) {
+          visionAdmission = std::move(expertStreaming.visionAdmission);
+          visionWeights.emplace(backend, std::string{});
+          // Reserve only the Metal handles; keep the checkpoint writers for each encode.
+          visionWeights->release();
+        }
+        auto &images = visionWeights ? *visionWeights : storage;
+        encoder = std::make_unique<ops::Pixtral>(backend, Loader(*source, &images).vision(), imagePatches, scratch);
       }
       if (expertStreaming.memoryBytes > 0) {
         std::vector<std::vector<LatentExpertSource>> streamSources;
@@ -2798,10 +2809,31 @@ void NemoChonk::reset(bool predict, uint32_t lane) {
 
 void NemoChonk::dropImages(uint32_t lane) { impl_->laneAt(lane).images.clear(); }
 
-void NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {
+metal::AllocationResult NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {
+  if (request.images.empty()) return {};
   auto &model = *impl_;
-  auto &lane = model.laneAt(laneIndex);
-  auto &backend = model.backend;
+  const auto encode = [&] { model.encodeImages(request, laneIndex); };
+  if (model.visionWeights) {
+    // Embeddings survive the pass. Only the current image's pixels are live.
+    uint64_t retained = 0, peak = 0;
+    for (const auto &image : request.images) {
+      if (image.end() <= request.restoredTokens) continue;
+      retained += alignUp(uint64_t{image.tokens} * Impl::rowBytes);
+      peak = std::max(peak, retained + alignUp(image.pixelBytes(imagePatchPixels)));
+    }
+    if (peak) {
+      static_cast<void>(model.expertStore->releaseToFloor());
+      const auto result = model.visionWeights->withTemporaryBuffers(model.visionAdmission, peak, encode);
+      if (!result) dropImages(laneIndex);
+      return result;
+    }
+  }
+  encode();
+  return {};
+}
+
+void NemoChonk::Impl::encodeImages(const ModelRequest &request, uint32_t laneIndex) {
+  auto &lane = laneAt(laneIndex);
   auto pixels = request.imagePixels;
   for (const auto &image : request.images) {
     const auto bytes = image.pixelBytes(imagePatchPixels);
@@ -2815,14 +2847,14 @@ void NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {
       }
       continue;
     }
-    if (!model.encoder || image.pixelsOmitted || pixels.size() < bytes)
+    if (!encoder || image.pixelsOmitted || pixels.size() < bytes)
       throw std::invalid_argument("invalid Pixtral image span");
     const auto input = shared(backend, bytes, "Pixtral image");
     std::memcpy(input.contents(), pixels.data(), bytes);
     pixels = pixels.subspan(bytes);
     const auto output = shared(backend, image.tokens * Impl::rowBytes, "image embeddings");
     CommandGraph graph;
-    model.encoder->encode(graph, image.grid(), input, output);
+    encoder->encode(graph, image.grid(), input, output);
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     // Each grid row has its own separator. Those positions keep the text
     // embedding even when the row straddles two prefill commands.

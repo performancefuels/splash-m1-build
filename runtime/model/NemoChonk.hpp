@@ -51,6 +51,8 @@ struct NemoExpertStreaming final {
   uint64_t memoryBytes = 0;
   // Minimum floor retained under pressure (0 -> automatic 85% floorShare).
   uint64_t floorBytes = 0;
+  // Only a single streamed safetensors lane can lend its cache to Pixtral.
+  metal::AllocationAdmission visionAdmission = {};
 };
 
 struct NemoLaneSubmit final {
@@ -110,7 +112,7 @@ public:
   [[nodiscard]] uint32_t context() const noexcept;
   [[nodiscard]] uint32_t poolPages() const noexcept;
   void reset(bool predict = false, uint32_t lane = 0);
-  void prepareImages(const ModelRequest &request, uint32_t lane = 0);
+  [[nodiscard]] metal::AllocationResult prepareImages(const ModelRequest &request, uint32_t lane = 0);
   void dropImages(uint32_t lane = 0);
   using DraftOptions = NemoDraftOptions;
   using LaneSubmit = NemoLaneSubmit;

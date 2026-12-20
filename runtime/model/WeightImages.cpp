@@ -1,5 +1,6 @@
 #include "model/WeightImages.hpp"
 
+#include "Checked.hpp"
 #include "model/Bfloat16.hpp"
 
 #include <dispatch/dispatch.h>
@@ -102,6 +103,29 @@ bool WeightImages::restore(const metal::AllocationAdmission &admit) {
   }
   released_ = restored_ < images_.size() || writing_ != nullptr;
   return !released_;
+}
+
+metal::AllocationResult WeightImages::withTemporaryBuffers(const metal::AllocationAdmission &admit,
+                                                           uint64_t extraBytes, const std::function<void()> &use) {
+  if (!released_ || restored_ || writing_ || backend_->commandInFlight())
+    throw std::logic_error("temporary weights require an idle released store");
+  uint64_t bytes = extraBytes;
+  for (const auto &image : images_)
+    bytes = checkedAdd(bytes, alignUp(image.buffer.sizeBytes()), "temporary weights");
+  return admit(bytes, [&] {
+    try {
+      for (const auto &image : images_) {
+        backend_->restoreMemory(image.buffer);
+        ++restored_;
+        image.write(contentsOf(image.buffer), image.buffer);
+      }
+      use();
+    } catch (...) {
+      release();
+      throw;
+    }
+    release();
+  });
 }
 
 std::vector<WeightImages::Contents> WeightImages::contents() const {

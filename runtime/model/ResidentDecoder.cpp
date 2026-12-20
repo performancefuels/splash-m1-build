@@ -599,7 +599,9 @@ StateAdmission ResidentDecoder::begin(const ModelRequest &request) {
   const auto freeIt = std::ranges::find_if(laneOwner_, [](const auto &owner) { return !owner.has_value(); });
   if (freeIt == laneOwner_.end()) return {.lane = {}, .failure = StateFailure::ConcurrencyLimit};
   sequences_.emplace(request.id, std::make_unique<Sequence>(request));
-  return resume(request);
+  const auto result = resume(request);
+  if (!result.granted()) sequences_.erase(request.id);
+  return result;
 }
 
 void ResidentDecoder::suspend(uint64_t id) {
@@ -627,8 +629,10 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   // Always keep predictor KV and prevReadout current when a predictor is
   // loaded so cached prefixes can be restored regardless of decoding mode.
   model_.reset(model_.hasPredictor(), lane);
-  model_.prepareImages(request, lane);
-  telemetry_.imageEncodes += request.images.size();
+  if (const auto images = model_.prepareImages(request, lane); !images)
+    return {.lane = {}, .failure = StateFailure::MemoryPressure, .allocationFailure = images.failure};
+  for (const auto &image : request.images)
+    if (image.end() > request.restoredTokens) ++telemetry_.imageEncodes;
   laneOwner_[lane] = request.id;
   sequence.lane = lane;
   return {.lane = lane};

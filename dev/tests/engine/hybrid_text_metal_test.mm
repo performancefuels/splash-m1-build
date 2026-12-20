@@ -6,6 +6,7 @@
 #include "model/LatentExpertStore.hpp"
 #include "model/NemoChonk.hpp"
 #include "model/ResidentDecoder.hpp"
+#include "model/WeightImages.hpp"
 #include "model/WeightSource.hpp"
 #include "ops/HybridText.hpp"
 #include "ops/Pixtral.hpp"
@@ -36,6 +37,49 @@ MetalBuffer zeros(MetalBackend &backend, uint64_t bytes) {
 }
 
 uint16_t *bits(MetalBuffer b) { return static_cast<uint16_t *>(b.contents()); }
+
+// Deferred image weights must be all-or-nothing even if a read fails after
+// the first allocation. A retry must fill the same handles with fresh bytes.
+void temporaryVisionWeights(MetalBackend &backend) {
+  const auto baseline = backend.memoryStats().allocatedBytes;
+  splash::model::WeightImages images(backend, {});
+  images.release();
+  uint8_t value = 17;
+  const auto a = images.loadBuffer("patch", 64, [&](std::span<uint8_t> bytes, const MetalBuffer &) {
+    bytes.front() = value;
+  });
+  bool fail = true;
+  const auto b = images.loadBuffer("merge", 32768, [&](std::span<uint8_t> bytes, const MetalBuffer &) {
+    if (fail) throw std::runtime_error("interrupted vision read");
+    bytes.back() = value + 1;
+  });
+  const auto empty = [&] {
+    require(backend.memoryStats().allocatedBytes == baseline && !a.contents() && !b.contents(),
+            "idle Pixtral buffers retained memory");
+  };
+  empty();
+  const auto denied = images.withTemporaryBuffers(
+      [](uint64_t bytes, const std::function<void()> &) -> AllocationResult {
+        require(bytes == 65536, "admission omitted page rounding or image rows");
+        return AllocationFailure::HostPressure;
+      },
+      16384, [] { throw std::runtime_error("encoded after memory refusal"); });
+  require(denied.failure == AllocationFailure::HostPressure, "lost image admission refusal");
+  empty();
+  rejects([&] { static_cast<void>(images.withTemporaryBuffers(admittedWithin, 0, [] {})); },
+          "interrupted vision read", "partial tower load succeeded");
+  empty();
+  fail = false;
+  for (int pass = 0; pass < 2; ++pass) {
+    ++value;
+    uint8_t result = 0;
+    const auto restored = images.withTemporaryBuffers(admittedWithin, 0, [&] {
+      result = splash::model::contentsOf(a).front() + splash::model::contentsOf(b).back();
+    });
+    require(bool(restored) && result == 2 * value + 1, "reused stale vision weights");
+    empty();
+  }
+}
 
 // The last dense row and nine sparse rows span two pages. Only the newest
 // key and token zero carry nonzero values. A future key must never win.
@@ -1886,6 +1930,7 @@ int main(int argc, char **argv) {
         (argc == 5 && std::string_view(argv[3]) != "dflash"))
       throw std::invalid_argument("usage: hybrid-text METALLIB [NANO_DIRECTORY [streamed | dflash DRAFT_DIR]]");
     MetalBackend backend(argv[1]);
+    temporaryVisionWeights(backend);
     // Delta, sparse attention and the two expert projections share
     // scratch. Even a full-length score tile should fit the same arena.
     {
