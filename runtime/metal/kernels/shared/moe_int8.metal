@@ -54,13 +54,14 @@ kernel void moe_expert_int8(device const char *codes [[buffer(0)]], device const
   const MoeTileDescriptor tile = tiles[t];
   const MoeGgufSegment s =
       moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
-                               slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0, sw1, smeta);
+                               p.routed_slot_bytes, slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0, sw1,
+                               smeta);
   const ulong out = ulong(tile.first_row) * p.output_size;
   prefill_int8_tile<F, Ep>(codes + ulong(tile.first_row) * p.input_size, scales + tile.first_row, s.w0, s.w1,
                            s.meta, output + out, output + out,
                            {p.input_size, tile.rows, p.routes, p.output_size, 0, p.input_size},
                            uint2(group.x, 0), lane, simd_group,
-                           moe_expert_scale(expert_scales, tile.expert, p.experts, Projection));
+                           moe_expert_scale(expert_scales, tile.expert, p.experts, Projection), p.swiglu_limit);
 }
 
 using MoeExpertInt8Kernel = void(device const char *, device const float2 *, device const MoeTileDescriptor *,

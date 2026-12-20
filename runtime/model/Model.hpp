@@ -244,14 +244,17 @@ struct ImageSpan final {
 // a side.
 [[nodiscard]] inline std::optional<std::string_view>
 imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
-                          uint64_t pixelBytes, uint32_t patchPixels) noexcept {
+                          uint64_t pixelBytes, uint32_t patchPixels,
+                          ops::VisionTower tower = ops::VisionTower::Qwen) noexcept {
   uint64_t previousEnd = 0;
   uint64_t gridPixelBytes = 0;
   for (const ImageSpan &span : spans) {
     const ops::ImageGrid grid = span.grid();
-    if (!grid.valid() || grid.patches() > ops::kMaximumImagePatches)
-      return "image grid must be even-sided and within the patch limit";
-    if (span.tokens != grid.mergedTokens())
+    if (!grid.validFor(tower) || grid.patches() > ops::kMaximumImagePatches)
+      return tower == ops::VisionTower::DeepSeek41
+                 ? "image grid must be non-empty and within the patch limit"
+                 : "image grid must be even-sided and within the patch limit";
+    if (span.tokens != grid.spanTokens(tower))
       return "image span tokens must equal the merged grid size";
     if (uint64_t{span.contentHeight} > uint64_t{span.gridHeight} * patchPixels ||
         uint64_t{span.contentWidth} > uint64_t{span.gridWidth} * patchPixels)
@@ -599,6 +602,7 @@ struct ModelCapabilities final {
   // The side of the square pixel patches of an image's grid (ImageSpan): its
   // vision tower's (ops::VisionLayout::patchSize).
   uint32_t imagePatchPixels = ops::kImagePatchPixels;
+  ops::VisionTower visionTower = ops::VisionTower::Qwen;
 };
 
 // A tier copy of one block's page, as reads of spilled K/V reach it on any

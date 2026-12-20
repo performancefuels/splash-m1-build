@@ -605,6 +605,181 @@ def check_inkling(binary, root):
         )
 
 
+DS41_HIDDEN = 32
+DS41_FFN = 64
+DS41_MERGED = DS41_HIDDEN * 9
+
+
+def deepseek41_fixture(root, shift=0, case=None):
+    """Writes a tiny DeepSeek-V4.1 vision mmproj (depth 2, width 32, 2x2
+    patches padded to 16, 3x3 merge) and its expected vision/model.bin."""
+    tensors = {}
+    sections = []
+    next_value = 0
+
+    def pick_dtype(rows, cols):
+        nonlocal next_value
+        dtype = DTYPES[(next_value + shift) % len(DTYPES)]
+        next_value += 1
+        return dtype
+
+    def values_for(count, exact_bf16=True):
+        vals = [float(((i % 17) - 8) * 0.125) for i in range(count)]
+        if not exact_bf16 and vals:
+            vals[0] = 1.0 / 3.0
+        return vals
+
+    def add(name, shape, stored_cols=None, exact_bf16=True):
+        rows = shape[0] if len(shape) == 1 else math.prod(shape[:-1])
+        cols = 1 if len(shape) == 1 else shape[-1]
+        dtype = pick_dtype(rows, cols)
+        vals = values_for(rows * cols, exact_bf16=exact_bf16)
+        raw = encode(vals, dtype)
+        gguf_shape = shape[::-1]
+        tensors[name] = (gguf_shape, dtype, raw, vals)
+        sc = stored_cols or cols
+        if len(shape) == 1:
+            sections.append(bfloat16(vals))
+        else:
+            row_bytes = bytearray()
+            pad = b"\x00\x00" * (sc - cols)
+            for r in range(rows):
+                row_bytes += bfloat16(vals[r * cols : (r + 1) * cols]) + pad
+            sections.append(bytes(row_bytes))
+        return vals
+
+    def zero(rows):
+        sections.append(bytes(2 * rows))
+
+    def add_stacked(names, rows_each, cols):
+        stacked = bytearray()
+        for name in names:
+            dtype = pick_dtype(rows_each, cols)
+            vals = values_for(rows_each * cols)
+            tensors[name] = ([cols, rows_each], dtype, encode(vals, dtype), vals)
+            stacked += bfloat16(vals)
+        sections.append(bytes(stacked))
+
+    dtype = pick_dtype(DS41_HIDDEN, 12)
+    pvals = values_for(DS41_HIDDEN * 12, exact_bf16=(case != "inexact-f32"))
+    if case == "inexact-f32":
+        dtype = "F32"
+    tensors["v.patch_embd.weight"] = (
+        [2, 2, 3, DS41_HIDDEN],
+        dtype,
+        encode(pvals, dtype),
+        pvals,
+    )
+    p_rows = bytearray()
+    for r in range(DS41_HIDDEN):
+        p_rows += bfloat16(pvals[r * 12 : (r + 1) * 12]) + b"\x00\x00" * 4
+    sections.append(bytes(p_rows))
+    add("v.patch_embd.bias", [DS41_HIDDEN])
+    add("v.post_ln.weight", [DS41_HIDDEN])
+    for i in range(2):
+        p = f"v.blk.{i}."
+        add(p + "ln1.weight", [DS41_HIDDEN])
+        add(p + "attn_qkv.weight", [3 * DS41_HIDDEN, DS41_HIDDEN])
+        add(p + "attn_qkv.bias", [3 * DS41_HIDDEN])
+        add(p + "attn_out.weight", [DS41_HIDDEN, DS41_HIDDEN])
+        add(p + "attn_out.bias", [DS41_HIDDEN])
+        add(p + "ln2.weight", [DS41_HIDDEN])
+        add_stacked([p + "ffn_gate.weight", p + "ffn_up.weight"], DS41_FFN, DS41_HIDDEN)
+        zero(2 * DS41_FFN)
+        add(p + "ffn_down.weight", [DS41_HIDDEN, DS41_FFN])
+        zero(DS41_HIDDEN)
+    add("mm.1.weight", [DS41_HIDDEN, DS41_MERGED])
+    add("mm.1.bias", [DS41_HIDDEN])
+    add("mm.2.weight", [DS41_HIDDEN, DS41_HIDDEN])
+    add("mm.2.bias", [DS41_HIDDEN])
+    add_stacked(
+        ["v.token_embd.img_start", "v.token_embd.img_end", "v.image_newline"],
+        1,
+        DS41_HIDDEN,
+    )
+    for sname in ("v.token_embd.img_start", "v.token_embd.img_end", "v.image_newline"):
+        _, sd, sraw, svals = tensors[sname]
+        tensors[sname] = ([DS41_HIDDEN], sd, sraw, svals)
+    (root / "expected.bin").write_bytes(weight_file("MDFV0001", 2, 0, sections))
+    metadata = {
+        "general.architecture": "clip",
+        "clip.projector_type": "deepseek41v",
+        "clip.use_silu": True,
+        "clip.vision.projection_dim": DS41_HIDDEN,
+        "clip.vision.patch_size": 2,
+        "clip.vision.embedding_length": DS41_HIDDEN,
+        "clip.vision.feed_forward_length": DS41_FFN,
+        "clip.vision.block_count": 2,
+        "clip.vision.attention.head_count": 2,
+        "clip.vision.projector.scale_factor": 3,
+        "clip.vision.attention.layer_norm_epsilon": 1e-6,
+        "clip.vision.image_mean": [0.5] * 3,
+        "clip.vision.image_std": [0.5] * 3,
+    }
+    if case == "epsilon":
+        metadata["clip.vision.attention.layer_norm_epsilon"] = 1e-5
+    if case == "projector":
+        metadata["clip.projector_type"] = "qwen3vl_merger"
+    if case == "unused":
+        tensors["v.unused.weight"] = (
+            [DS41_HIDDEN],
+            "F32",
+            bytes(4 * DS41_HIDDEN),
+            [0.0] * DS41_HIDDEN,
+        )
+    if case == "shape":
+        shape, dtype, raw, vals = tensors["v.blk.1.ffn_gate.weight"]
+        tensors["v.blk.1.ffn_gate.weight"] = (shape + [1], dtype, raw, vals)
+    gguf_tensors = [(n, s, GGML_TYPES[d], r) for n, (s, d, r, _) in tensors.items()]
+    write_gguf(root / "mmproj.gguf", metadata, gguf_tensors)
+
+
+def check_deepseek41(binary, root):
+    for shift in range(3):
+        directory = root / f"ds41-gguf-{shift}"
+        directory.mkdir()
+        deepseek41_fixture(directory, shift)
+        res = subprocess.run(
+            [
+                binary,
+                "deepseek41-gguf",
+                str(directory),
+                str(directory / "expected.bin"),
+            ],
+            text=True,
+            capture_output=True,
+        )
+        assert res.returncode == 0, ("deepseek41", shift, res.stderr)
+    for case, expected in {
+        "epsilon": ("epsilon",),
+        "projector": ("unsupported vision GGUF architecture",),
+        "unused": ("v.unused.weight", "does not use"),
+        "shape": ("v.blk.1.ffn_gate.weight", "shape"),
+        "inexact-f32": ("v.patch_embd.weight", "BF16"),
+    }.items():
+        directory = root / f"ds41-{case}"
+        directory.mkdir()
+        deepseek41_fixture(directory, 0, case)
+        res = subprocess.run(
+            [
+                binary,
+                "deepseek41-gguf",
+                str(directory),
+                str(directory / "expected.bin"),
+            ],
+            text=True,
+            capture_output=True,
+        )
+        errors = res.stderr.strip().splitlines()
+        assert res.returncode == 1 and errors, ("deepseek41", case, res.stderr)
+        assert all(p in errors[-1] for p in expected), (
+            "deepseek41",
+            case,
+            expected,
+            res.stderr,
+        )
+
+
 def quantized_scales(source):
     scales = (
         "scales" if source in ("mlx", "mlx-community", "mlx-lm") else "weight_scale"
@@ -700,6 +875,7 @@ def main():
         )
         assert result.returncode == 0, result.stderr
         check_inkling(binary, root)
+        check_deepseek41(binary, root)
         print(
             "Vision layouts from MLX, transformers, mlx-community's Qwen4, MLX-LM and "
             "GGUF, exact BF16 conversion, "

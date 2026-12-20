@@ -56,6 +56,13 @@ struct ExpertStoreStats final {
     uint64_t prefetched = 0;
     uint64_t readAhead = 0;
     uint64_t readBytes = 0;
+    // Where a round starts its own reads before it waits for the read-ahead's
+    // readers (the demand-first policy of a trial's SPLASH_EXPERT_AHEAD): the
+    // routed experts it took over while a reader still read them, and the
+    // places of unrouted experts whose readers it waited for when it ran out
+    // of free ones.
+    uint64_t aheadLate = 0;
+    uint64_t aheadFreed = 0;
     LatencyStats pickup, work, resume;
   };
   Use uses[2];

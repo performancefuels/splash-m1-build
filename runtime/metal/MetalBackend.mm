@@ -2135,8 +2135,17 @@ struct MetalBackend::Impl {
     // instead of 93-144 ms (M2 Max, Flash-Next Q2_0; served with 24G of
     // experts, 4.6 against 44.6 tok/s). A spin held until the work ahead ended
     // gained nothing over plain steps there.
+    // SPLASH_HOST_STEP_SPIN=1 (a trial's) has Apple7/8 check the spin and spin as the later families do. The spin
+    // gained nothing there on a store that holds nearly every expert; one that reads 40% of its routes leaves
+    // the GPU idle for milliseconds a step, and an M2 Max then ran a decode pass's GPU work at low clocks for
+    // stretches of 30 to 90 s (DeepSeek-V4.1-Flash, 2026-12-15: 0.24 s a pass against 0.12 s, which a steady
+    // one-thread load from another process restored).
     void checkHostStepSpin() {
-        if (capabilities.isApple7Or8()) {
+        static const bool forced = [] {
+            const char *value = std::getenv("SPLASH_HOST_STEP_SPIN");
+            return value && std::string_view(value) == "1";
+        }();
+        if (capabilities.isApple7Or8() && !forced) {
             nextSpinCheck = AwakeClock::time_point::max();
             return;
         }
@@ -2147,6 +2156,9 @@ struct MetalBackend::Impl {
                 case SpinCheck::Seen:
                     hostStepSpin = std::move(spin);
                     nextSpinCheck = AwakeClock::time_point::max();
+                    if (capabilities.isApple7Or8())
+                        logLine("Metal host steps keep the GPU awake on GPU family ", capabilities.appleGpuFamily,
+                                " (SPLASH_HOST_STEP_SPIN).");
                     return;
                 case SpinCheck::Unseen:
                     logWarning("Metal host steps run without keeping the GPU awake: a GPU spin did not see the "

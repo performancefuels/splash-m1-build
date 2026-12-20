@@ -264,6 +264,7 @@ class CallbackStreamer:
         stop_sequences=(),
         on_stop=None,
         tags=(),
+        tag_leads=(),
     ):
         self.tokenizer = tokenizer
         self.callback = callback
@@ -289,6 +290,11 @@ class CallbackStreamer:
         # a request's spelled tags text (tokenization.added_tokens).
         self.spelled = tuple(tag for tag in tags if tag in self.visible.values())
         self.unmarked = ""
+        # Each tag that a text of the format's call syntax holds after a lead
+        # the model writes as other tokens (ChatFormat.tag_leads: DSML's "<"
+        # before its marker): an end held before that tag's token that ends
+        # its lead is the tag's text, and is sent unmarked.
+        self.tag_leads = tuple(tag_leads)
         # The tokens of the run since the last tag, and the pieces of text
         # the stream decoded of them, joined at the run's end so that a token
         # costs the same however long the run is: += on a string an
@@ -317,9 +323,16 @@ class CallbackStreamer:
             # A tag's token ends any spelling of one before it. The end held
             # for a tag it might have begun is sent marked: text after the
             # tag, which a reader may join to it where it drops the tag (a
-            # frame of the answer's text), cannot complete it.
+            # frame of the answer's text), cannot complete it; but an end
+            # that leads the tag in a call's text (tag_leads) is that text's.
             held, self.unmarked = self.unmarked, ""
-            if held:
+            if held and not (
+                tag
+                and any(
+                    text.startswith(own) and lead.endswith(held)
+                    for own, lead in self.tag_leads
+                )
+            ):
                 held = held[0] + SPELLED_TAG_MARK + held[1:]
             text = held + text
         else:
@@ -1399,6 +1412,7 @@ class NativeBackend:
             job.stop_sequences,
             stop_matched,
             () if job.chat_format is None else job.chat_format.tags,
+            () if job.chat_format is None else job.chat_format.tag_leads,
         )
         state = _JobState(job, streamer)
         request = self._generation_request(job)

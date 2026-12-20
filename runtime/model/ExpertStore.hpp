@@ -193,6 +193,17 @@ public:
   void bind(uint32_t block, ops::BlockMoeWeights &weights);
   void addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
                const std::function<void()> &beside = {}) const override;
+  // Under SPLASH_EXPERT_PASS_AHEAD=1 and the demand policy: one host step after the pass's load is repacked,
+  // which reads the next pass's experts ahead into the whole staging (after the last pass, the next block's
+  // first range), for that pass's load to take over.
+  void addPassAhead(metal::CommandGraph &graph, uint32_t block, bool decode,
+                    std::shared_ptr<const ops::MoePassAhead> next) const override;
+  // The slots block `block`'s size holds now: a block's experts at least, but in a store whose steps load in
+  // passes (DeepSeek-V4.1's), whose deep layouts keep a verify lane's routes alone.
+  [[nodiscard]] uint32_t liveSlots(uint32_t block) const override;
+  // Under SPLASH_EXPERT_PASS_AHEAD=1, no more than the staging has places: a pass's experts are then all read
+  // ahead while the GPU runs the pass before.
+  [[nodiscard]] uint32_t passSlots(uint32_t block) const override;
   [[nodiscard]] ExpertStoreStats stats() const;
   // The bytes its loads read from the sources, of both phases, as the last
   // round published them (ExpertStoreStats::Use::readBytes): a command's

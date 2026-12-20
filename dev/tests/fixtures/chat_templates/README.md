@@ -32,3 +32,32 @@ not templates distributed with the runtime.
   `Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file` in
   `unsloth/Inkling-2-Mini-GGUF` (revision
   `ae9327c5fbc7333116ba32eee78bb5d2bbefae4f`) holds byte for byte.
+- `deepseek41.jinja`: embedded `tokenizer.chat_template` of
+  `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00001-of-00004.gguf` in
+  `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF`, revision
+  `653a9874aa38c356233c5f3cc8c96b19a43b57eb`, which adapts Unsloth's
+  DeepSeek-V4.1 template to DeepSeek's `encoding/encoding.py`.
+- `deepseek41-encoding/`: the cases of DeepSeek's reference encoder,
+  `encoding/tests/test_input_N.json` with the prompts it renders,
+  `test_output_N.txt`, in
+  [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170/encoding/tests)
+  (MIT license), revision `1bae0e1088993b9b82de08f59de5be5a34e42170`, which
+  `deepseek41.jinja` renders alike (`dev/tests/server/test_deepseek_format.py`).
+- `deepseek41-1214.jinja`: embedded `tokenizer.chat_template` of
+  `IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf` in
+  `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`, revision
+  `9868d0a998a8ab2e23864e1e1fdb330b4f56cbda`, a port of DeepSeek's
+  `encoding/encoding.py` that takes OpenAI's efforts as DeepSeek's API maps
+  them (xhigh as high) and a history call's arguments as an object alone. It
+  renders the cases of `deepseek41-encoding/` alike, which
+  [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/1589ebaad349c28fa53ee02584ff0b48c1728522/encoding/tests)
+  (revision `1589ebaad349c28fa53ee02584ff0b48c1728522`) holds byte for byte
+  (`dev/tests/server/test_deepseek_1214_format.py`).
+- `deepseek41-1214-encoding.json`: requests, each with the prompt that
+  release's reference encoder (`encoding/encoding.py`, SHA-256
+  `bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f`, MIT
+  license) renders from it under each `reasoning_effort` listed: a request's
+  tools in its first system message, or in an empty one before a
+  conversation without, and the efforts by DeepSeek's own names for Splash's
+  (minimal as low, medium as high, xhigh as max). `deepseek41-1214.jinja`
+  renders them alike through the server.

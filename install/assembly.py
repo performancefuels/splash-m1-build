@@ -15,7 +15,10 @@ The paths an assembly links, and what reads each:
                          a vision tower's tensors (SafetensorsCheckpoint.mm;
                          the engine's model-check names a tower's prefixes)
   target/<name>.gguf     the GGUF target, or the parts of a split one
-                         (GgufTarget.cpp findTargetGgufs)
+                         (GgufTarget.cpp findTargetGgufs), the last of them
+                         under the name the others imply where the variants
+                         share it, as DeepSeek-V4.1's Engram tables
+                         (upstream.shared_last_part)
   tokenizer/config.json  the same configuration again, from which the
                          server's AutoTokenizer.from_pretrained chooses the
                          tokenizer class
@@ -30,6 +33,8 @@ The paths an assembly links, and what reads each:
                          DraftCheckpoint.cpp), with the mask token's
                          embedding, draft/mask_embedding.safetensors, when
                          the release ships one
+  draft/<name>.gguf      a DeepSeek-V4.1 target's DSpark draft
+                         (ModelDescriptor.mm, DSpark.cpp)
   vision/<shard>         the MLX shards holding a vision tower's tensors
                          (VisionLoader.cpp, through SafetensorsCheckpoint.mm)
   vision/mmproj.gguf     the GGUF vision projector (VisionLoader.cpp)
@@ -325,6 +330,21 @@ def matches_hub_model(record, model):
     )
 
 
+def recorded_files(models_root: Path):
+    """Each file entry the assemblies under models_root record, by the path it
+    records (file_record), for reusing a digest a file whose path, size and
+    times are unchanged already has: a new selection of the same sources
+    reads none of them again. Records of another shape are skipped."""
+    entries = {}
+    resolved = models_root / ".resolved"
+    for assembly in sorted(resolved.iterdir()) if resolved.is_dir() else ():
+        record = recorded(assembly)
+        for entry in record["files"].values() if record else ():
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                entries.setdefault(entry["path"], entry)
+    return entries
+
+
 def family(path: Path):
     """The family the assembly path names was installed as, its record's
     (families.FAMILIES); None without a record of the shape build writes, or
@@ -335,11 +355,22 @@ def family(path: Path):
 
 def vocabulary(path: Path) -> int:
     """The vocabulary the assembly path names serves: its DFlash2 draft's
-    (draft/config.json), which the engine refuses unless it is its target's
-    (ModelDescriptor.mm readDraftLayout)."""
-    size = models.read_json(Path(path) / "draft/config.json").get("vocab_size")
+    (draft/config.json) when present, otherwise its target's config.json
+    (vocab_size or text_config.vocab_size), which covers draft-free and DSpark
+    assemblies."""
+    root = Path(path)
+    draft_cfg = root / "draft/config.json"
+    if draft_cfg.exists():
+        source = draft_cfg
+        size = models.read_json(source).get("vocab_size")
+    else:
+        source = root / "config.json"
+        config = models.read_json(source)
+        size = config.get("vocab_size")
+        if size is None and isinstance(config.get("text_config"), dict):
+            size = config["text_config"].get("vocab_size")
     if type(size) is not int or size <= 0:
-        raise models.ModelError(f"{path}/draft/config.json names no vocabulary size")
+        raise models.ModelError(f"{source} names no vocabulary size")
     return size
 
 

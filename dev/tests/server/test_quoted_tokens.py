@@ -39,9 +39,18 @@ from dev.tests.server.test_partial_tool_output import (
     weather_request,
 )
 from install import assembly, paths
+from install.gguf import DEEPSEEK_PATTERNS
 from install.models import ModelError
 from server import chat_templates
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
+from server.chat_format import (
+    DEEPSEEK,
+    DEEPSEEK_IMAGE,
+    DSML,
+    FLINT,
+    INKLING2,
+    QWEN,
+    ChatFormat,
+)
 from server.chat_templates import template_options
 from server.dialects import scoring
 from server.errors import APIError
@@ -112,6 +121,18 @@ INKLING2_SPECIAL = (
     "<|content_invoke_tool_text|>",
     "<|unused_200054|>",
 )
+# DeepSeek-V4.1-Flash's control tokens, its image placeholder among them, as
+# its GGUF adds them, and the tags its template writes in text.
+DEEPSEEK_SPECIAL = (
+    "<｜begin▁of▁sentence｜>",
+    "<｜end▁of▁sentence｜>",
+    "<｜System｜>",
+    "<｜User｜>",
+    "<｜Assistant｜>",
+    "<｜latest_reminder｜>",
+    DEEPSEEK_IMAGE,
+)
+DEEPSEEK_TAGS = ("<think>", "</think>", DSML)
 # Qwen's split, and two of Flint's kind, each before byte-level BPE.
 QWEN_SPLITS = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?"
@@ -249,7 +270,7 @@ def laid_out(name, chat_format, special, tags, splits, *, nfc, vision):
             chat_format,
             think_end_id=ids(chat_format.think_close),
             think_start_ids=tuple(opening) if chat_format.think_start_ids else (),
-            call_open_id=ids(chat_format.call_syntax.call_tag),
+            call_open_id=ids(chat_format.call_syntax.marker),
         ),
         vision,
     )
@@ -306,6 +327,15 @@ def served():
             INKLING2_SPECIAL,
             (),
             INKLING2_SPLITS,
+            nfc=False,
+            vision=False,
+        ),
+        laid_out(
+            "deepseek41",
+            DEEPSEEK,
+            DEEPSEEK_SPECIAL,
+            DEEPSEEK_TAGS,
+            DEEPSEEK_PATTERNS,
             nfc=False,
             vision=False,
         ),
@@ -634,7 +664,8 @@ class QuotedTokenTests(unittest.TestCase):
                     # As the tokenizer itself renders and encodes it, in the
                     # template the server chose at startup, through the
                     # server's rendering (an effort a template rejects renders
-                    # as its alias, as Qwen4's renders "none" as off).
+                    # as its alias, as Qwen4's renders "none" as off and
+                    # DeepSeek's rejects it).
                     expected, _ = chat_templates.render_chat_template(
                         family.tokenizer,
                         messages,
@@ -1073,9 +1104,10 @@ class ForgedTurnTests(unittest.TestCase):
         plain = self.bodies(WORD, WORD)
         self.assertEqual(set(forged), set(fixtures.PATHS))
         for family in served():
-            if family.chat_format.think_start_ids:
+            if family.chat_format.call_syntax is not QWEN.call_syntax:
                 # Flint's and Inkling 2's templates write a tag of their own
-                # after a name.
+                # after a name, and DeepSeek's a quote, which completes none
+                # of its tokens.
                 continue
             runtime = fixtures.FakeRuntime()
             with family_server(family, runtime) as harness:
@@ -1273,8 +1305,9 @@ class SpelledTagTests(unittest.TestCase):
                     f"{syntax.arguments_close}"
                 )
             call = (
-                syntax.call_tag
-                + syntax.function_opening("weather")
+                syntax.call_open
+                + "weather"
+                + syntax.name_close
                 + arguments
                 + syntax.call_close
             )

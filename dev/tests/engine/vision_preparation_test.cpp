@@ -13,6 +13,7 @@
 // padding is zero.
 
 #include "TestFiles.hpp"
+#include "model/DeepSeek41Vision.hpp"
 #include "model/VisionLoader.hpp"
 #include "model/VisionPreparation.hpp"
 #include "model/WeightLayout.hpp"
@@ -67,10 +68,12 @@ int main(int argc, char **argv) {
     }
     if (argc != 4)
       throw std::runtime_error(
-          "usage: vision-preparation [inkling-]safetensors|[inkling-]gguf DIRECTORY EXPECTED | padding DIRECTORY");
+          "usage: vision-preparation [inkling-|deepseek41-]safetensors|[inkling-|deepseek41-]gguf DIRECTORY EXPECTED | padding DIRECTORY");
     std::string_view format = argv[1];
     const bool inkling = format.starts_with("inkling-");
+    const bool deepseek41 = format.starts_with("deepseek41-");
     if (inkling) format.remove_prefix(std::string_view("inkling-").size());
+    else if (deepseek41) format.remove_prefix(std::string_view("deepseek41-").size());
     if (format != "safetensors" && format != "gguf")
       throw std::runtime_error("invalid vision-preparation arguments");
     const auto source = format == "safetensors" ? model::VisionSource::Safetensors
@@ -105,6 +108,21 @@ int main(int argc, char **argv) {
                 .positionGridSide = 2,
                 .patchSize = 2,
                 .spatialMerge = 2};
+    if (deepseek41)
+      layout = {.tower = ops::VisionTower::DeepSeek41,
+                .depth = 2,
+                .hiddenSize = 32,
+                .patchDimension = 12,
+                .paddedPatchDimension = 16,
+                .intermediateSize = 64,
+                .paddedIntermediateSize = 64,
+                .mergedHiddenSize = 288,
+                .outputHiddenSize = 32,
+                .heads = 2,
+                .headDimension = 16,
+                .positionGridSide = 0,
+                .patchSize = 2,
+                .spatialMerge = 3};
     // The installer's check of the tower's headers, before any download,
     // binds it as a start does: it refuses the same names, types and shapes,
     // in the same words, and plans the same image of what only its values

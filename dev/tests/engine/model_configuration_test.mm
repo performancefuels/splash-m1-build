@@ -15,6 +15,7 @@
 #include "TestDrafts.hpp"
 #include "TestFiles.hpp"
 #include "TestModel.hpp"
+#include "model/DSpark.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/RopeScaling.hpp"
 #include "model/WeightStore.hpp"
@@ -879,6 +880,22 @@ void testVisionConfig(const std::filesystem::path &fixtures) {
        })
     refuses(vision.with(&SourceModel::config, refused.from, refused.to), refused.error,
             "a vision config was accepted with " + std::string(refused.to));
+  const test::TemporaryDirectory dsRoot("splash-ds-vision");
+  test::writeFile(dsRoot.path() / "model.json",
+                  R"({"version":1,"model":"community/ds41","target_format":"gguf","vision_format":"gguf"})");
+  const auto dsBytes = test::readFile(fixtures / "deepseek-v4.1-flash" / "config.json");
+  std::string dsConfig(dsBytes.begin(), dsBytes.end());
+  test::writeFile(dsRoot.path() / "config.json", dsConfig);
+  const model::ModelDescriptor dsVision = model::inspectModelRoot(dsRoot.path());
+  require(dsVision.valid() && dsVision.hasVision() &&
+              dsVision.capabilities.visionTower == ops::VisionTower::DeepSeek41 &&
+              dsVision.capabilities.imagePatchPixels == 14,
+          "DeepSeek-V4.1 GGUF vision descriptor failed");
+  const auto pos = dsConfig.find(R"("patch_size": 14)");
+  dsConfig.replace(pos, 16, R"("patch_size": 16)");
+  test::writeFile(dsRoot.path() / "config.json", dsConfig);
+  rejects([&] { static_cast<void>(model::inspectModelRoot(dsRoot.path())); },
+          "vision config patch_size mismatch", "DeepSeek-V4.1 vision config with patch_size 16 was accepted");
 }
 
 // A GGUF MoE target is served by the routed experts its config states, which
@@ -1952,9 +1969,34 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
           "an Inkling-2-Mini adapter was accepted");
 }
 
+// DeepSeek-V4.1-Flash's DSpark as the runtime sizes it (dsparkDraftLayout):
+// its own layers and block, its target's widths and vocabulary, its latent as
+// one KV head and the target layers it reads, none of a DFlash2 draft's
+// sizes.
+void testDSpark() {
+  model::DSparkLayout dspark;
+  dspark.layers.layers = 3;
+  dspark.blockSize = 5;
+  dspark.noiseToken = 128799;
+  dspark.markovRank = 256;
+  dspark.targetLayerValues = {37, 38, 39};
+  dspark.targetLayerCount = 3;
+  const model::DFlashDraftLayout layout = model::dsparkDraftLayout(dspark);
+  require(layout.dspark() && !layout.dflash() && layout.present() && layout.layers == 3 &&
+              layout.hiddenSize == 5120 && layout.vocabularySize == 129280 && layout.kvHeads == 1 &&
+              layout.attentionHeadDimension == 512 && layout.blockSize == 5 &&
+              std::ranges::equal(layout.targetLayerIds(), dspark.targetLayers()) &&
+              layout.targetHiddenSize() == 3 * 5120 && !layout.qkvSize && !layout.intermediateSize &&
+              !layout.selectorRank,
+          "DSpark's runtime layout was not its target's widths and its own block");
+  require(layout.stateLayout() == model::DraftStateLayout{3, 1, 512, 5120} && layout.stateLayout().valid(),
+          "DSpark's lane state was not three rings of one latent head and its context window");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
+    testDSpark();
     testFamilies(argv[1]);
     testOqhConfig(argv[1]);
     testLoraAdapter(argv[1]);
@@ -1970,9 +2012,9 @@ int main(int argc, char **argv) {
     testNextLayerMix(argv[1]);
     testLoopAdapter(argv[1]);
     testDraftHeads(argv[1]);
-    std::cout << "model configuration: every family, LoRA adapters, sources, one rule per value, quantization, vision, "
-                 "pruned experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, loop "
-                 "adapters, draft heads PASS\n";
+    std::cout << "model configuration: DSpark, every family, LoRA adapters, sources, one rule per value, quantization, "
+                 "vision, pruned experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, "
+                 "loop adapters, draft heads PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

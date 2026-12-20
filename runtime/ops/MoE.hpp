@@ -25,7 +25,11 @@ namespace splash::ops {
 // by the softmax of their scores; SigmoidNormalized, by each one's
 // sigmoid(score) over the sum of theirs plus 1e-20, in fp32. A sigmoid
 // router selects by score as it would by sigmoid(score), which is monotonic.
-enum class MoeRouter : uint8_t { Softmax, SigmoidNormalized };
+// SqrtSoftplusNormalized (DeepSeek-V4.1's) selects by sqrt(softplus(score))
+// plus the block's selection bias (BlockMoeWeights::selectionBias) and weights
+// each expert by its sqrt(softplus(score)) over the sum of theirs plus 1e-20,
+// times MoeShape::routeScale.
+enum class MoeRouter : uint8_t { Softmax, SigmoidNormalized, SqrtSoftplusNormalized };
 
 // The routings the MoE kernels compile (kernels/shared/moe.metal,
 // kernels/shared/moe_gguf.metal):
@@ -58,6 +62,9 @@ inline constexpr std::array kCompiledMoeRoutings{
     // expert, and SwiGLU softcapped at 4 (gate) and 25 (up).
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_EXPERT_SLOTS, "_sigmoid_biased_s0", "_s0",
                        true, 4, 25, "_softcap4_25"},
+    // DeepSeek-V4.1's: a biased sqrt-softplus router, and an ungated shared
+    // expert of the routed experts' width.
+    CompiledMoeRouting{MoeRouter::SqrtSoftplusNormalized, 1, false, SPLASH_MOE_WIDE_EXPERT_SLOTS, "_sqrtsoftplus_s1", ""},
 };
 
 // A biased selection is the sigmoid router's, of a block without a shared
@@ -82,6 +89,12 @@ struct MoeShape final {
   uint32_t expertsPerToken = 0;
   uint32_t expertIntermediateSize = 0;
   MoeRouter router = MoeRouter::Softmax;
+  // The factor of the routed experts' weights (DeepSeek-V4.1's 1.5).
+  float routeScale = 1.0f;
+  // The SwiGLU clamp of every expert, routed and shared: up to [-limit,
+  // limit] and gate to at most limit before silu(gate) * up (DeepSeek-V4.1's
+  // 10); 0 for none.
+  float swigluLimit = 0.0f;
   uint32_t sharedSlices = 1;
   bool sharedGate = true;
   // Whether every block's experts are resident and in a routing and formats
@@ -132,11 +145,12 @@ struct MoeShape final {
 
 // A GGUF expert projection: the routed experts' format and size, slots * N
 // rows of K inputs, whose planes the block's chunks hold (ExpertChunks; a
-// resident block's routed planes are its one chunk's), and the shared
-// expert's segment, whose format may differ, of its sharedSlices slices' N
-// rows each in their order (the rows of slice s of a shared gate or up, rows
-// s * N on; the column window s of a shared down, which a planner lays out
-// so: gguf::TensorRows::windows).
+// resident block's routed planes are its one chunk's, an expert store's
+// those of its slots, each of which keeps an expert's planes together), and
+// the shared expert's segment, whose format may differ, of its sharedSlices
+// slices' N rows each in their order (the rows of slice s of a shared gate or
+// up, rows s * N on; the column window s of a shared down, which a planner
+// lays out so: gguf::TensorRows::windows).
 struct BlockExpertProjection final {
   QuantizedSegment routed;
   QuantizedSegment shared;
@@ -150,16 +164,19 @@ struct BlockExpertProjection final {
 // (metal::AddressTable). Slot s < floorSlots is local slot s of chunk 0; any
 // other is local slot (s - floorSlots) % chunkSlots of chunk
 // 1 + (s - floorSlots) / chunkSlots. A local slot l's planes start at row
-// l * N of its chunk's regions. The blocks of a store size share the chunks
-// and how many of them are live: a store gives its last chunks back while
-// memory is short and takes them again, between commands (keep), and every
-// copy's list names the live chunks alone, one list per count of them, so
-// that the dispatches of a command share one address table, which never
-// names memory given back. The chunks are checked view by view once, where
-// `of` makes them, for the slots, floor and chunk slots and routed formats
-// and sizes it records, which stay those of every chunk; a block's expert
-// passes then only require its own slots and segments to be those
-// (checkedFor). A default value is empty.
+// l * N of its chunk's regions; or, in chunks of slotBytes() bytes a slot,
+// which keep each slot's planes together (an expert store's), each view
+// starts at its plane in the chunk's first slot, and slot l's plane
+// l * slotBytes() bytes after it. The blocks of a store size (in such
+// chunks, those of a layout of formats) share the chunks' views and how many
+// of them are live: a store gives its last chunks back while memory is short
+// and takes them again, between commands (keep), and every copy's list names
+// the live chunks alone, one list per count of them, so that the dispatches
+// of a command share one address table, which never names memory given back.
+// The chunks are checked view by view once, where `of` makes them, for the
+// slots, floor and chunk slots and routed formats and sizes it records, which
+// stay those of every chunk; a block's expert passes then only require its
+// own slots and segments to be those (checkedFor). A default value is empty.
 class ExpertChunks final {
 public:
   ExpertChunks() = default;
@@ -170,11 +187,14 @@ public:
   // chunks, together `slots` slots or more, and each view of a chunk holds
   // its slots' planes (the floor chunk min(floorSlots, slots) slots, each
   // elastic chunk chunkSlots of them but the last that holds slots, which
-  // holds the rest) as requireSegmentPlanes counts a segment of their rows. A
-  // format without plane1 has its meta view in plane1's entry.
+  // holds the rest) as requireSegmentPlanes counts a segment of their rows,
+  // or, with slotBytes, its last slot's plane from (held - 1) * slotBytes on,
+  // as it counts a segment of an expert's rows. A format without plane1 has
+  // its meta view in plane1's entry.
   [[nodiscard]] static ExpertChunks of(std::vector<metal::MetalBuffer> planes, uint32_t floorSlots,
                                        uint32_t chunkSlots, uint32_t slots, const QuantizedSegment &gate,
-                                       const QuantizedSegment &up, const QuantizedSegment &down);
+                                       const QuantizedSegment &up, const QuantizedSegment &down,
+                                       uint32_t slotBytes = 0);
 
   // The live chunks' views, MOE_EXPERT_CHUNK_ADDRESSES per chunk in the
   // expert kernels' order; null for a default value.
@@ -184,6 +204,9 @@ public:
   }
   [[nodiscard]] uint32_t floorSlots() const noexcept { return floorSlots_; }
   [[nodiscard]] uint32_t chunkSlots() const noexcept { return chunkSlots_; }
+  // The bytes from a slot's planes to the next slot's, 0 for views of a
+  // region's slots of the projection's rows in turn.
+  [[nodiscard]] uint32_t slotBytes() const noexcept { return slotBytes_; }
   [[nodiscard]] bool empty() const noexcept { return !live_; }
   // Every chunk, and the first of them that are live, all of them until
   // keep() keeps fewer.
@@ -226,6 +249,7 @@ private:
   uint32_t floorSlots_ = 0;
   uint32_t chunkSlots_ = 0;
   uint32_t slots_ = 0;
+  uint32_t slotBytes_ = 0;
   std::array<Routed, 3> routed_{}; // gate, up, down
 };
 
@@ -257,6 +281,10 @@ class MoeExpertStream;
 struct BlockMoeWeights final {
   QuantizedSegment router;           // [experts][hidden]
   QuantizedSegment sharedScalarGate; // [1][hidden]
+  // A biased selection's or SqrtSoftplusNormalized router's selection bias, F32 [experts].
+  metal::MetalBuffer selectionBias = {};
+  // Optional vision-token router selection bias (exp_probs_b_vl.bias), F32 [experts].
+  metal::MetalBuffer imageSelectionBias = {};
   BlockExpertProjection gate;
   BlockExpertProjection up;
   BlockExpertProjection down;
@@ -267,8 +295,6 @@ struct BlockMoeWeights final {
   uint32_t streamBlock = 0;
   metal::MetalBuffer loadSlotTable = {};
   ExpertChunks chunks = {};
-  // A biased selection's bias (MoeShape::selectionBias), F32 [experts].
-  metal::MetalBuffer selectionBias = {};
   // Views of the shared expert for a layer whose adapter updates it.
   Projection sharedGateProjection = {}, sharedUpProjection = {}, sharedDownProjection = {};
   bool sharedLora = false;
@@ -283,9 +309,22 @@ struct BlockMoeWeights final {
 
 // One MoE step of a block a load serves: its plan, and its buffers once the
 // grouping wrote their tiles (MoeScratch::tileDescriptors and tileCount).
+// `pass` when the load is one pass of a step that runs in passes over ranges
+// of the block's experts: its plan's rows are the range's bound, not the
+// step's rows, and its buffers' input is the whole step's.
 struct MoeLoadPart final {
   const MoeBuffers *buffers = nullptr;
   const MoePlan *plan = nullptr;
+  bool pass = false;
+};
+
+// What a step that runs in passes knows of its next pass as one pass's load
+// runs (MoeExpertStream::addPassAhead): the experts that pass routes, in
+// ascending order; or, after its last pass, that the next block's first pass
+// follows (`nextBlock`), whose routes nothing names yet.
+struct MoePassAhead final {
+  std::vector<uint32_t> experts;
+  bool nextBlock = false;
 };
 
 // Routed experts that stream into the slots of a store (model::ExpertStore),
@@ -303,6 +342,20 @@ public:
   virtual ~MoeExpertStream() = default;
   virtual void addLoad(metal::CommandGraph &graph, std::span<const MoeLoadPart> parts, uint32_t block,
                        const std::function<void()> &beside = {}) const = 0;
+  // After a pass's load (a MoeLoadPart::pass) of block `block`, for a decode
+  // step's (`decode`) or a prompt chunk's: a stream may add a host step that
+  // reads `next`'s experts ahead while the GPU runs the pass's experts. The
+  // step fills `next` before the pass's load runs.
+  virtual void addPassAhead(metal::CommandGraph &, uint32_t /*block*/, bool /*decode*/,
+                            std::shared_ptr<const MoePassAhead> /*next*/) const {}
+  // The slots block `block` has now, which grow and shrink with the memory
+  // the engine leaves the store: a block's experts at least (every expert, a
+  // stream that does not say), but in a store whose steps load in passes
+  // (MoE::aroundLoad).
+  [[nodiscard]] virtual uint32_t liveSlots(uint32_t /*block*/) const { return UINT32_MAX; }
+  // The experts one pass of a step that runs in passes over block `block` takes: its live slots, or the fewer a
+  // stream that reads a pass's experts ahead holds for one.
+  [[nodiscard]] virtual uint32_t passSlots(uint32_t block) const { return liveSlots(block); }
 };
 
 // The tiles of a step's routes, sorted by expert into tiles of at most
@@ -516,6 +569,8 @@ struct MoeBuffers final {
   // prompt chunk has no lanes: every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
+  // Optional per-row image-token mask (uint8_t[rows]) for VL selection bias.
+  metal::MetalBuffer imageRows = {};
 };
 
 // What a MoE block's combine reads (kernels/shared/moe.metal moe_combine):
@@ -562,8 +617,13 @@ struct MoE final {
   // QwenTarget::addPrefillLayers) run their routings, one load of the union
   // beside the first step's resident work, then each step's work through its
   // combine before the next step's: they share the scratch their gathers and
-  // passes write, all but their routing. With `convolution` (a verify step's)
-  // the combine runs it on its rows (MoeCombineConvolution).
+  // passes write, all but their routing. A step of a streamed block that does
+  // not run around a load (aroundLoad: only where the store's live slots are
+  // fewer than the block's experts, a DeepSeek-V4.1 store's deep layouts)
+  // groups its routes as a resident block's and loads its experts in
+  // addExpertOutputs, a range of the block's slots a pass, with no
+  // addResident. With `convolution` (a verify step's) the combine runs it on
+  // its rows (MoeCombineConvolution).
   static void addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
                          const BlockMoeWeights &weights, const MoePlan &plan);
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
@@ -576,6 +636,13 @@ struct MoE final {
   static void addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                         const BlockMoeWeights &weights, const MoePlan &plan,
                         const MoeCombineConvolution *convolution = nullptr);
+  // A streamed step runs around a single load when the slots can hold every
+  // expert (every store's but one that loads in passes), or one decode step's
+  // worst-case routes. Otherwise addExpertOutputs loads bounded groups of
+  // experts before the combine reads the complete result. False for a
+  // resident block.
+  [[nodiscard]] static bool aroundLoad(const MoeBuffers &buffers, const BlockMoeWeights &weights,
+                                       const MoePlan &plan) noexcept;
   // A combine (`combine`, its rows the step's) running a verify step's
   // convolution of its rows (`convolution`, ShortConvolution::verifyParams'),
   // in one dispatch (moe_combine_convolution): the bits the combine into
@@ -593,12 +660,15 @@ struct MoE final {
   // (unread without shape.selectionBias): the router's fp32
   // scores in `scores` (rows of shape.routerWidth()), then each row's top-k
   // experts and the shared slices with their routing weights in `selected`
-  // and `routingWeights` (shape.routesPerToken() per row).
+  // and `routingWeights` (shape.routesPerToken() per row). A
+  // SqrtSoftplusNormalized router ranks by `selectionBias` too.
   static void addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatTile routerTile);
+                        MoeShape shape, FloatTile routerTile,
+                        const metal::MetalBuffer &imageSelectionBias = {},
+                        const metal::MetalBuffer &imageRows = {});
   // A streamed experts' load (MoeExpertStream::addLoad): the gate, up and
   // down projections of up to `jobs` experts, job j's projection z staged in
   // `staging` as native rows or as the planes its checkpoint stores, plane s

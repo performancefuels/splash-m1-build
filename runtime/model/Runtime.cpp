@@ -6,6 +6,7 @@
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
 #include "StderrLine.hpp"
+#include "model/DSparkDraft.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/KvBlockCache.hpp"
 #include "model/KvHistoryStream.hpp"
@@ -473,11 +474,14 @@ struct Runtime::Impl {
   // A lane's proposals of a cycle beside its draft's (proposeChain): its
   // host chain's tokens, whether they are forced, tokens the target selects
   // whatever its logits, which grows no tree of its draft's beside them, and
-  // their chances (VerifyBudget::laneChances).
+  // their chances (VerifyBudget::laneChances); and whether the chain is its
+  // tree alone, as a forced chain is, a lookup chain of a model without a
+  // draft, or one in place of DSpark's (chooseDSparkChain).
   struct LaneProposals final {
     uint32_t chain = 0;
     bool forced = false;
     std::vector<float> chances;
+    bool alone = false;
   };
 
   // Two disjoint views in idle prefill workspace alternate: a rejected
@@ -609,14 +613,22 @@ struct Runtime::Impl {
   // layers have no modules an adapter names). Unused without an update,
   // where the draft runs the target's head itself.
   ops::Projection draftHead;
-  DFlashDraft draftModel;
+  // The DFlash2 draft, which proposes each decode cycle's trees; none for a
+  // model installed without one, whose cycles verify each lane's anchor and
+  // its host chain alone.
+  std::optional<DFlashDraft> draftModel;
+  // DeepSeek-V4.1's DSpark in its place (DFlashDraftLayout::dspark), whose
+  // context the target's captures feed as a DFlash2 draft's and whose
+  // proposals are a chain a lane.
+  std::unique_ptr<DSparkDraft> dsparkModel;
   // The acceptance model and costs a decode cycle's rows follow
   // (--verify-rows auto): its step's rows, by the costs the start measures
   // (StepCosts), each of which a lane holds it verifies, or for a target
   // whose experts stream those at least the floor of its cycles' online cost
   // line (CostLine). None under --verify-rows all: a cycle's step then
   // verifies a draft's block a lane, no more than each lane holds, so that
-  // its outputs repeat.
+  // its outputs repeat; and no step costs without a draft, whose lanes'
+  // chains a cycle verifies whole.
   std::optional<VerifyBudget> verifyBudget;
   std::optional<StepCosts> stepCosts;
   std::optional<CostLine> costLine;
@@ -838,10 +850,6 @@ struct Runtime::Impl {
                         },
                         value.model.target)),
         draftHead(withoutLora(targetModel->vocabularyProjection())),
-        draftModel(value.model.draft, value.backend, operators,
-                   targetModel->vocabularyProjection().lora ? draftHead : targetModel->vocabularyProjection(),
-                   geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
-                   geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
@@ -849,6 +857,14 @@ struct Runtime::Impl {
       throw std::invalid_argument(
           "model runtime resources do not match the loaded model");
     }
+    if (value.model.draft.layout.dflash())
+      draftModel.emplace(value.model.draft, value.backend, operators,
+                         targetModel->vocabularyProjection().lora ? draftHead : targetModel->vocabularyProjection(),
+                         geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
+                         geometry.target.narrowDraftVocabulary);
+    if (value.model.dspark)
+      dsparkModel = std::make_unique<DSparkDraft>(*value.model.dspark, targetModel->vocabularyProjection(),
+                                                  value.backend, operators);
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
@@ -894,10 +910,12 @@ struct Runtime::Impl {
     prefillClasses = operators.prefillRowClasses(moe, relativeAttention, geometry.target.kvLayout,
                                                  geometry.target.hyperConnected());
     if (value.verifyRows == VerifyRows::Auto) {
-      verifyBudget.emplace();
+      // DSpark's confidences are its own: its lanes' models start from its
+      // prior.
+      verifyBudget.emplace(model.draft.layout.dspark() ? VerifyBudget::kDSparkPrior : VerifyBudget::kPrior);
       if (model.expertStore()) {
         costLine.emplace(stepClasses);
-      } else {
+      } else if (drafts()) {
         const bool rising = geometry.target.ffnKind == QwenFfnKind::SparseMoe;
         if (operators.calibration().simdgroupMma && rowKernels.relativeAttention) {
           std::array<std::vector<uint32_t>, kLaneCount> wideClasses;
@@ -976,6 +994,9 @@ struct Runtime::Impl {
     backend.preparePipelines(graph.dispatches());
   }
 
+  // Whether the model decodes with a draft, a DFlash2 draft or DSpark.
+  [[nodiscard]] bool drafts() const noexcept { return draftModel || dsparkModel; }
+
   Request &request(uint64_t id) {
     auto found = requests.find(id);
     if (found == requests.end())
@@ -1015,8 +1036,7 @@ struct Runtime::Impl {
   }
 
   uint64_t embeddingBytes(const ImageSpan &span) const {
-    return uint64_t{span.grid().mergedTokens()} *
-           geometry.target.hiddenSize * sizeof(uint16_t);
+    return uint64_t{span.tokens} * geometry.target.hiddenSize * sizeof(uint16_t);
   }
 
   // The bytes of an image's pixels in the tower's patches.
@@ -1504,18 +1524,30 @@ struct Runtime::Impl {
     return blocks;
   }
 
+  // The RoPE tables of a command's target rows and its draft's. A model
+  // without a draft has no draft tables, whose buffers have no bytes, which
+  // no dispatch binds: the kernel writes none, binding the target's in their
+  // place.
   void addRopeTables(CommandGraph &graph, MetalBuffer targetPositions,
                      uint32_t targetRows, MetalBuffer draftPositions,
                      uint32_t draftRows, MetalBuffer targetCos,
                      MetalBuffer targetSin, MetalBuffer draftCos,
                      MetalBuffer draftSin) const {
-    // A target without RoPE builds no target tables, its draft's alone.
+    // A target without RoPE builds no target tables; a model without a
+    // DFlash2 draft builds no draft tables.
     const uint32_t rotatedRows = geometry.target.rotaryPairs ? targetRows : 0;
+    MetalBuffer targetFrequencies = prefillArena->get(PrefillTensor::TargetInverseFrequencies);
+    MetalBuffer draftFrequencies = prefillArena->get(PrefillTensor::DraftInverseFrequencies);
+    if (!draftModel) {
+      draftFrequencies = targetFrequencies;
+      draftCos = targetCos;
+      draftSin = targetSin;
+      draftRows = 0;
+    }
     if (!rotatedRows && !draftRows) return;
     ops::RoPE::addTables(
         graph, std::move(targetPositions), std::move(draftPositions),
-        prefillArena->get(PrefillTensor::TargetInverseFrequencies),
-        prefillArena->get(PrefillTensor::DraftInverseFrequencies),
+        std::move(targetFrequencies), std::move(draftFrequencies),
         std::move(targetCos), std::move(targetSin), std::move(draftCos),
         std::move(draftSin),
         {.target_rows = rotatedRows,
@@ -2110,7 +2142,15 @@ struct Runtime::Impl {
   // A request as the target reads it beyond a step's rows: its tokens, a
   // prefill's its prompt, and their RoPE positions.
   static QwenTargetRequest targetRequest(const Request &entry) {
-    return {entry.tokens, [&entry](uint64_t logical) { return ropePosition(entry, logical); }};
+    std::function<bool(uint64_t)> isImage;
+    if (!entry.images.empty()) {
+      isImage = [&entry](uint64_t logical) {
+        for (const ImageState &image : entry.images)
+          if (logical >= image.span.offset && logical < image.span.end()) return true;
+        return false;
+      };
+    }
+    return {entry.tokens, [&entry](uint64_t logical) { return ropePosition(entry, logical); }, std::move(isImage)};
   }
 
   // The states a sequence of `rows` rows captures inside them, in their
@@ -2212,23 +2252,31 @@ struct Runtime::Impl {
     return chunks;
   }
 
-  // Computes a restored lane's draft rings from its context window.
+  // Computes a restored lane's draft rings from its context window; a model
+  // without a draft has none.
   void addDraftRebuild(CommandGraph &graph, uint32_t lane,
                        const Request::DraftRebuild &rebuild) const {
+    if (dsparkModel) {
+      dsparkModel->addContextRebuild(graph, draftPrefillBuffers(*prefillArena, 0), states.window(lane),
+                                     states.draft(lane), rebuild.rows, rebuild.begin, lane);
+      return;
+    }
+    if (!draftModel)
+      return;
     auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, 0); };
     ops::RoPE::addDraftRangeTables(graph, p(PrefillTensor::DraftInverseFrequencies),
                                    p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin),
                                    rebuild.rows, rebuild.begin, kPrefillRows, operators.calibration().simdgroupMma);
-    draftModel.addContextRebuild(graph, draftPrefillBuffers(*prefillArena, 0), states.window(lane),
-                                 states.draft(lane), rebuild.rows, rebuild.begin);
+    draftModel->addContextRebuild(graph, draftPrefillBuffers(*prefillArena, 0), states.window(lane),
+                                  states.draft(lane), rebuild.rows, rebuild.begin);
   }
 
   // Creates the pipelines of a draft rebuild of `rows` on `lane` without
-  // running it (Runtime::warmupPrefill).
+  // running it (Runtime::warmupPrefill); none where no draft is bound.
   void prepareDraftRebuild(uint32_t lane, uint32_t rows) const {
     CommandGraph graph;
     addDraftRebuild(graph, lane, {0, rows});
-    backend.preparePipelines(graph.dispatches());
+    if (!graph.dispatches().empty()) backend.preparePipelines(graph.dispatches());
   }
 
   // Creates the pipelines only a state captured inside a prefill chunk runs,
@@ -2341,7 +2389,7 @@ struct Runtime::Impl {
       proposals[lane] = proposeChain(entry, lane, samplingPolicy(entry), depths[lane]);
       positions[lane] = items[lane].logicalPosition;
     }
-    {
+    if (draftModel) {
       CommandGraph tail;
       tail.prepareAlternates();
       encodeDraftAhead(tail, entries, std::span(positions).first(width));
@@ -2405,7 +2453,7 @@ struct Runtime::Impl {
   // takes the lane's window.
   void addDraftContext(CommandGraph &graph, std::span<const PrefillChunk> chunks, uint32_t index) {
     const PrefillChunk &chunk = chunks[index];
-    if (!chunk.capturedRows) return;
+    if (!chunk.capturedRows || !drafts()) return;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (replacedCaptures) {
       const uint32_t width = geometry.target.capturedHiddenSize();
@@ -2447,8 +2495,13 @@ struct Runtime::Impl {
           }
         }
     }
-    draftModel.addContextPrefill(graph, draftPrefillBuffers(*prefillArena, index), chunk.capturedRows,
-                                 std::span(spans).first(spanCount), windowCaptures);
+    if (dsparkModel)
+      dsparkModel->addContextPrefill(graph, draftPrefillBuffers(*prefillArena, index),
+                                     prefillArena->get(PrefillTensor::DraftPositions, index), chunk.capturedRows,
+                                     std::span(spans).first(spanCount), windowCaptures);
+    else
+      draftModel->addContextPrefill(graph, draftPrefillBuffers(*prefillArena, index), chunk.capturedRows,
+                                    std::span(spans).first(spanCount), windowCaptures);
   }
 
   // What a prefill command leaves its completion, by lane, indexed like
@@ -2851,20 +2904,26 @@ struct Runtime::Impl {
   // (prepareDecodeLane) or a tail (ops::DraftAttention::addAhead) wrote: the
   // RoPE tables of its positions, the draft's rows alone (the target's follow
   // the layout the cycle's selector writes: encodeBatchVerifyInput), the
-  // embedding of its input tokens and the mask rows its block fills.
+  // embedding of its input tokens and the mask rows its block fills. DSpark
+  // rotates its latents itself and takes the embedding alone; a model
+  // without a draft has none.
   void encodeDraftInputs(CommandGraph &graph, uint32_t lanes) const {
-    addRopeTables(graph, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lanes * kDecodeRows, {},
-                  {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, lanes),
-                  decodeArena->batchSlice(DecodeTensor::DraftRopeSin, lanes));
-    targetModel->addDraftEmbedding(graph, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
-                                   decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes * kDraftRows);
-    draftModel.addMaskRows(graph, decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes);
+    if (draftModel)
+      addRopeTables(graph, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lanes * kDecodeRows,
+                    {}, {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, lanes),
+                    decodeArena->batchSlice(DecodeTensor::DraftRopeSin, lanes));
+    if (drafts())
+      targetModel->addDraftEmbedding(graph, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
+                                     decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes * kDraftRows);
+    if (draftModel)
+      draftModel->addMaskRows(graph, decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes);
   }
 
   // The draft step of a decode cycle: its inputs and its layers, over the
   // cache lengths it writes for their attention, unless they ran ahead in
   // the last cycle's tail (encodeDraftAhead), then its head and its
-  // proposals.
+  // proposals; DSpark's chain a lane, or without a draft each lane's host
+  // chain alone.
   void encodeDraftBatchGraph(CommandGraph &graph,
                              std::span<Request *const> entries,
                              std::span<const uint64_t> logicalPositions,
@@ -2884,7 +2943,6 @@ struct Runtime::Impl {
     std::array<uint32_t, kLaneCount> cacheLengths{};
     for (uint32_t lane = 0; lane < lanes; ++lane)
       cacheLengths[lane] = static_cast<uint32_t>(logicalPositions[lane]);
-    const DFlashDecodeBuffers buffers = draftDecodeBuffers(entries);
     std::array<ops::DraftTreeLane, kLaneCount> trees{};
     std::array<std::span<const uint32_t>, kLaneCount> tokens{};
     for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -2896,10 +2954,10 @@ struct Runtime::Impl {
       tokens[lane] = entry.tokens;
       tree.depth = depths[lane];
       // A lane grows a tree beside its host chain, but beside a forced one,
-      // whose tokens the target selects (proposeForcedChain); a constrained
-      // lane's grammar finds each row's mask along the row's path
-      // (ConstrainedDecodeTicket).
-      tree.children = proposals[lane].forced ? 0 : SPLASH_TREE_CHILDREN;
+      // whose tokens the target selects (proposeForcedChain), or one that is
+      // its tree alone (LaneProposals::alone); a constrained lane's grammar
+      // finds each row's mask along the row's path (ConstrainedDecodeTicket).
+      tree.children = proposals[lane].forced || proposals[lane].alone ? 0 : SPLASH_TREE_CHILDREN;
       tree.chain = std::min(proposals[lane].chain, tree.depth);
       entry.lookupChain.resize(std::min<size_t>(entry.lookupChain.size(), tree.chain));
       // Its draft steps' estimates are its policy's acceptance model's, a
@@ -2922,16 +2980,6 @@ struct Runtime::Impl {
       }
 #endif
     }
-    const DFlashDraftStep draft = draftModel.step(std::span(cacheLengths).first(lanes),
-                                                  std::span(tokens).first(lanes), std::span(trees).first(lanes));
-    if (layers == DraftLayers::Run) {
-      encodeDraftInputs(graph, lanes);
-      const MetalBuffer lengths = decodeArena->get(0, DecodeTensor::DraftAttentionLengths);
-      ops::DraftAttention::writeLengths(lengths, draft.cacheLengths,
-                                        operators.draftAttention(geometry.draft.attentionShape(), lanes));
-      draftModel.addLayers(graph, buffers, lanes, lengths);
-    }
-    draftModel.addHead(graph, buffers, draft);
     const ops::DraftSelectorBuffers selection{
         d(DecodeTensor::Logits),          d(DecodeTensor::TopPartialIds),   d(DecodeTensor::TopPartialValues),
         d(DecodeTensor::Candidates),      d(DecodeTensor::Unary),           d(DecodeTensor::SelectorHidden),
@@ -2940,7 +2988,18 @@ struct Runtime::Impl {
         d(DecodeTensor::DraftTreeDraws),  d(DecodeTensor::DraftTreeNext),   d(DecodeTensor::DraftTreeCaps),
         d(DecodeTensor::InputTokens),     d(DecodeTensor::TreeRows),        d(DecodeTensor::LaneLayout),
         d(DecodeTensor::VerifySources)};
-    draftModel.addSelection(graph, selection, draft);
+    if (draftModel) {
+      encodeDFlashDraft(graph, entries, std::span(cacheLengths).first(lanes), std::span(tokens).first(lanes),
+                        std::span(trees).first(lanes), selection, layers);
+    } else if (dsparkModel) {
+      // DSpark's step never runs ahead (encodeDraftAhead): its inputs are
+      // this cycle's.
+      encodeDraftInputs(graph, lanes);
+      encodeDSparkDraft(graph, entries, std::span(cacheLengths).first(lanes), std::span(trees).first(lanes),
+                        selection, step, storage);
+    } else {
+      writeChainTrees(std::span(trees).first(lanes), proposals);
+    }
     ops::DraftSelector::addVerifyRows(graph, selection, step, floor);
   }
 
@@ -2953,8 +3012,12 @@ struct Runtime::Impl {
   // inputs would be (prepareDecodeLane). The next cycle continues it only
   // where the results bear that out (continuesDraftAhead); the head and the
   // proposals, which read the lanes' tokens and plans, stay with that cycle.
+  // Only a DFlash2 draft's layers run ahead: DSpark's read the cycle's own
+  // block, and a model without a draft has none.
   void encodeDraftAhead(CommandGraph &graph, std::span<Request *const> entries,
                         std::span<const uint64_t> positions) {
+    if (!draftModel)
+      return;
     const auto lanes = static_cast<uint32_t>(entries.size());
     std::array<uint32_t, kLaneCount> starts{};
     for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -2967,7 +3030,7 @@ struct Runtime::Impl {
         decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lengths, std::span(starts).first(lanes),
         geometry.target.maskToken, operators.draftAttention(geometry.draft.attentionShape(), lanes));
     encodeDraftInputs(graph, lanes);
-    draftModel.addLayers(graph, draftDecodeBuffers(entries), lanes, lengths);
+    draftModel->addLayers(graph, draftDecodeBuffers(entries), lanes, lengths);
   }
 
   // Each lane's next position and anchor as the tail of the cycle whose
@@ -3027,6 +3090,69 @@ struct Runtime::Impl {
     backend.settleTail();
   }
 
+  // DSpark's trees, a chain a lane (DSparkDraft): its layers over each
+  // lane's block, the embeddings of its anchor and noise tokens, and the
+  // chain of its proposals or of the lane's host chain.
+  void encodeDSparkDraft(CommandGraph &graph, std::span<Request *const> entries,
+                         std::span<const uint32_t> cacheLengths, std::span<const ops::DraftTreeLane> trees,
+                         const ops::DraftSelectorBuffers &selection, const ops::StepRows &step, uint32_t storage) {
+    DSparkDecodeBuffers buffers{.input = decodeArena->batchSlice(DecodeTensor::DraftHidden0, storage),
+                                .logits = selection.logits,
+                                .rings = {}};
+    std::vector<std::array<MetalBuffer, kLaneCount>> values;
+    bindDraftRings(entries, buffers.rings, values);
+    dsparkModel->addDecode(graph, buffers, cacheLengths, step);
+    dsparkModel->addSelection(graph, selection, trees);
+  }
+
+  // A DFlash2 draft's trees: its inputs and layers over the lanes' query
+  // rows, unless they ran ahead in the last cycle's tail (encodeDraftAhead),
+  // then its head and its selector (ops::DraftSelector).
+  void encodeDFlashDraft(CommandGraph &graph, std::span<Request *const> entries,
+                         std::span<const uint32_t> cacheLengths, std::span<const std::span<const uint32_t>> tokens,
+                         std::span<const ops::DraftTreeLane> trees, const ops::DraftSelectorBuffers &selection,
+                         DraftLayers layers) {
+    const auto lanes = static_cast<uint32_t>(entries.size());
+    const DFlashDecodeBuffers buffers = draftDecodeBuffers(entries);
+    const DFlashDraftStep draft = draftModel->step(cacheLengths, tokens, trees);
+    if (layers == DraftLayers::Run) {
+      encodeDraftInputs(graph, lanes);
+      const MetalBuffer lengths = decodeArena->get(0, DecodeTensor::DraftAttentionLengths);
+      ops::DraftAttention::writeLengths(lengths, draft.cacheLengths,
+                                        operators.draftAttention(geometry.draft.attentionShape(), lanes));
+      draftModel->addLayers(graph, buffers, lanes, lengths);
+    }
+    draftModel->addHead(graph, buffers, draft);
+    draftModel->addSelection(graph, selection, draft);
+  }
+
+  // A cycle's trees without a draft, which the host writes as the selector
+  // would (ops::DraftSelectorBuffers): each lane's anchor and the first
+  // tree.chain tokens of its host chain (proposeChain), a chain, each row of
+  // no draft probability and its chain's chance to it, drawing no children.
+  void writeChainTrees(std::span<const ops::DraftTreeLane> trees, std::span<const LaneProposals> proposals) const {
+    for (uint32_t lane = 0; lane < trees.size(); ++lane) {
+      const auto get = [&](DecodeTensor tensor) { return decodeArena->get(lane, tensor); };
+      auto *tokens = contents<uint32_t>(get(DecodeTensor::DraftTreeTokens), "tree tokens");
+      auto *tree = contents<ops::TreeRow>(get(DecodeTensor::DraftTrees), "trees");
+      auto *scores = contents<float>(get(DecodeTensor::DraftTreeScores), "tree scores");
+      auto *draws = contents<uint8_t>(get(DecodeTensor::DraftTreeDraws), "tree draws");
+      auto *caps = contents<float>(get(DecodeTensor::DraftTreeCaps), "tree caps");
+      const auto *chain = contents<uint32_t>(get(DecodeTensor::ChainTokens), "chain tokens");
+      const uint32_t rows = 1 + trees[lane].chain;
+      for (uint32_t row = 0; row < rows; ++row) {
+        tokens[row] = row ? chain[row - 1] : trees[lane].anchor;
+        tree[row] = {(2U << row) - 1U, static_cast<uint16_t>(row ? row - 1 : SPLASH_TREE_ROOT),
+                     static_cast<uint16_t>(row)};
+        scores[2 * row] = row ? -1.0F : 1.0F;
+        scores[2 * row + 1] = row ? proposals[lane].chances[row - 1] : 1.0F;
+        caps[row] = 1.0F;
+        std::fill_n(draws + uint64_t{row} * SPLASH_TREE_CHILDREN, SPLASH_TREE_CHILDREN, uint8_t{0xff});
+      }
+      *contents<uint32_t>(get(DecodeTensor::DraftTreeSizes), "tree size") = rows;
+    }
+  }
+
   // A lane's proposals of a cycle beside its draft's: its host chain of at
   // most `depth` tokens in the lane's chain rows (DecodeTensor::ChainTokens
   // and ChainRates) and its chances (VerifyBudget::laneChances). A thinking
@@ -3037,8 +3163,37 @@ struct Runtime::Impl {
     entry.lookupChain.clear();
     if (const uint32_t forced = policy.thinkingCutoff ? policy.thinkingCutoff->replacedProposals() : 0)
       return proposeForcedChain(lane, policy.thinkingCutoff->end.first(forced), depth);
-    return entry.grammarChain.empty() ? proposeLookup(entry, lane, depth)
-                                      : proposeForcedChain(lane, entry.grammarChain, depth);
+    if (!entry.grammarChain.empty())
+      return proposeForcedChain(lane, entry.grammarChain, depth);
+    LaneProposals proposals = proposeLookup(entry, lane, depth);
+    // Without a draft the lookup chain is the lane's tree; DSpark's is a
+    // chain, beside which a lookup chain grows none (chooseDSparkChain).
+    proposals.alone = !drafts();
+    if (dsparkModel) chooseDSparkChain(entry, proposals, depth);
+    return proposals;
+  }
+
+  // A DSpark lane's tree is a chain, its proposals' or a lookup chain's
+  // (dspark_tree): the lookup chain's where it expects more accepted tokens,
+  // the sum of its chances, than DSpark's last tree's rows past the anchor
+  // (keepChances; before its first, every row's 1 of its block), as deep as
+  // the lane's depth; else DSpark's, the lookup chain proposed none.
+  void chooseDSparkChain(Request &entry, LaneProposals &proposals, uint32_t depth) const {
+    if (!proposals.chain)
+      return;
+    const auto expected = [&](std::span<const float> chances) {
+      float sum = 0.0F;
+      for (size_t at = 0; at < std::min<size_t>(chances.size(), depth); ++at) sum += chances[at];
+      return sum;
+    };
+    const std::vector<float> block(geometry.draft.blockSize, 1.0F);
+    const float draft = expected(entry.chances ? std::span<const float>(entry.chances->draft) : std::span(block));
+    if (expected(proposals.chances) > draft) {
+      proposals.alone = true;
+      return;
+    }
+    entry.lookupChain.clear();
+    proposals = {};
   }
 
   // A host chain whose every token the target selects once the path before
@@ -3153,8 +3308,10 @@ struct Runtime::Impl {
   std::vector<float> laneCurve(const Request &entry, const LaneProposals &proposals, uint32_t depth) const {
     static const std::vector<float> unknown(kDraftRows - 1, 1.0F);
     std::span<const float> draft, chain = proposals.chances;
-    if (!proposals.forced) {
-      draft = entry.chances ? std::span<const float>(entry.chances->draft) : std::span<const float>(unknown);
+    if (!proposals.forced && !proposals.alone) {
+      // DSpark's block proposes fewer rows than a DFlash2 draft's.
+      const size_t block = dsparkModel ? std::min<size_t>(geometry.draft.blockSize, unknown.size()) : unknown.size();
+      draft = entry.chances ? std::span<const float>(entry.chances->draft) : std::span(unknown).first(block);
       if (!proposals.chain && entry.chances)
         chain = entry.chances->joined;
     }
@@ -3280,6 +3437,17 @@ struct Runtime::Impl {
     std::array<uint32_t, kLaneCount> startPositions{};
     for (uint32_t lane = 0; lane < lanes; ++lane)
       startPositions[lane] = static_cast<uint32_t>(items[lane].logicalPosition);
+    if (dsparkModel) {
+      DSparkCommitBuffers buffers{.captured = d(DecodeTensor::CapturedTargetHidden),
+                                  .projected = d(DecodeTensor::ContextProjected),
+                                  .hidden = d(DecodeTensor::ContextHidden),
+                                  .retainedRows = d(DecodeTensor::RetainedRows),
+                                  .rings = {}};
+      std::vector<std::array<MetalBuffer, kLaneCount>> values;
+      bindDraftRings(entries, buffers.rings, values);
+      dsparkModel->addContextCommit(graph, buffers, std::span(startPositions).first(lanes), step);
+      return;
+    }
     // Where decode captures states, each lane's window takes the rows it
     // retained as its rings do, so that it stays current for a capture.
     DFlashContextBuffers buffers;
@@ -3295,7 +3463,7 @@ struct Runtime::Impl {
     buffers.retainedRows = d(DecodeTensor::RetainedRows);
     buffers.laneRows = d(DecodeTensor::LaneLayout);
     bindDraftRings(entries, buffers.persistentKeys, buffers.persistentValues);
-    draftModel.addContextCommit(graph, std::move(buffers), std::span(startPositions).first(lanes), step);
+    draftModel->addContextCommit(graph, std::move(buffers), std::span(startPositions).first(lanes), step);
   }
 
   void encodeBatchAcceptance(CommandGraph &graph,
@@ -3416,7 +3584,10 @@ struct Runtime::Impl {
                                .foldAuxiliary = fold.auxiliary},
                               rows, step);
     // The window takes the first rows of the lane's retained path, which
-    // its capture holds when the lane retained them.
+    // its capture holds when the lane retained them; a model without a draft
+    // keeps none.
+    if (!draftModel)
+      return;
     ops::DraftAttention::addWindowCommit(graph, decodeArena->all(DecodeTensor::ContextHidden),
                                          window, decodeArena->get(lane, DecodeTensor::RetainedRows),
                                          decodeArena->get(lane, DecodeTensor::LaneLayout), step.rows, rows, position,
@@ -3424,22 +3595,25 @@ struct Runtime::Impl {
   }
 
   // A verify's selection, acceptance and commits, which end its cycle's last
-  // command: the K/V of the paths the lanes accepted, the target's state
-  // commit and the DFlash2 draft's, whose rings take the rows the lanes
-  // retained, and the states the lanes capture.
+  // command: the K/V of the paths the lanes accepted (of the target's pages
+  // of paged attention), the target's state commit and the draft's, whose
+  // rings take the rows the lanes retained, and the states the lanes
+  // capture.
   void encodeVerifyCommit(CommandGraph &graph, std::span<Request *const> entries,
                           std::span<const ModelBatchItem> items,
                           std::span<const uint32_t> maximumRetained, const ops::StepRows &step) {
     encodeTargetVerifyBatchPolicy(graph, entries, step);
     encodeBatchAcceptance(graph, entries, maximumRetained, step);
-    encodeKvPathCommit(graph, entries, items, step);
+    if (geometry.target.pagedAttention())
+      encodeKvPathCommit(graph, entries, items, step);
     encodeTargetStateCommit(graph, entries, step);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     // A plain step leaves the draft's context and the captures alone.
     if (plainRows)
       return;
 #endif
-    encodeDraftStateCommitBatch(graph, entries, items, step);
+    if (drafts())
+      encodeDraftStateCommitBatch(graph, entries, items, step);
     encodeDecodeCaptures(graph, entries, items, maximumRetained, step);
   }
 
@@ -4496,9 +4670,13 @@ Runtime::decodeAsync(const BatchPlan &plan,
     depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
     proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
     curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
-    // The rows the lane holds: its anchor and its tree to its depth, or, for
-    // a forced chain, which grows no tree beside it, the chain.
-    holds[lane] = 1 + (proposals[lane].forced ? std::min(proposals[lane].chain, depths[lane]) : depths[lane]);
+    // The rows the lane holds: its anchor and its tree to its depth, DSpark's
+    // no deeper than its block, or, for a chain that is its tree alone (a
+    // forced one, which grows no tree beside it), the chain.
+    const bool alone = proposals[lane].forced || proposals[lane].alone;
+    holds[lane] = 1 + (alone ? std::min(proposals[lane].chain, depths[lane])
+                             : impl_->dsparkModel ? std::min(impl_->geometry.draft.blockSize, depths[lane])
+                                                  : depths[lane]);
     requests[lane] = &entry;
     logicalPositions[lane] = item.logicalPosition;
   }
@@ -4623,16 +4801,20 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // A cycle of the same lanes continues it: on the 48 GB M5 Pro the GPU
   // otherwise stood 0.25-0.27 ms a cycle between a verify's end and the next
   // draft's start, and on an M5 Max 0.31-0.34 ms (Qwen4-35B-A3B, one lane).
+  // Only a DFlash2 draft has one: DSpark's step reads the cycle's own block,
+  // and a model without a draft runs none.
   CommandGraph tail = impl_->newGraph(Impl::GraphSite::DecodeAhead);
-  const auto tailPart = [&] {
-    impl_->encodeDraftAhead(tail, entries, std::span(logicalPositions).first(width));
-    impl_->recordGraph(Impl::GraphSite::DecodeAhead, tail);
-    return tail.command();
-  };
+  std::function<metal::Command()> tailPart;
+  if (impl_->draftModel)
+    tailPart = [&] {
+      impl_->encodeDraftAhead(tail, entries, std::span(logicalPositions).first(width));
+      impl_->recordGraph(Impl::GraphSite::DecodeAhead, tail);
+      return tail.command();
+    };
   CommandTicket command =
       impl_->backend.submitCommandPartsAsync(draft.command(), targetPart, std::move(completion), tailPart,
                                              layers == Impl::DraftLayers::RanAhead);
-  if (const uint64_t follows = impl_->backend.tailFollows()) {
+  if (const uint64_t follows = impl_->draftModel ? impl_->backend.tailFollows() : 0) {
     Impl::DraftAhead next{.follows = follows, .width = width};
     for (uint32_t lane = 0; lane < width; ++lane) {
       next.requests[lane] = requests[lane]->id;
@@ -4923,13 +5105,10 @@ uint32_t Runtime::prefillTailAlignment() const noexcept {
 
 std::vector<uint32_t> Runtime::prefillRowClasses() const { return impl_->prefillClasses; }
 std::string Runtime::activationsDescription(uint32_t contextTokens) const {
-  // Each attention layer's variant, where they attend through paged attention.
-  std::vector<ops::AttentionVariant> paged;
   const QwenTargetGeometry &target = impl_->geometry.target;
-  for (uint32_t layer = 0; impl_->relativeAttention.empty() && layer < target.kvLayout.attentionLayers; ++layer)
-    if (std::find(paged.begin(), paged.end(), target.attentionVariant(layer)) == paged.end())
-      paged.push_back(target.attentionVariant(layer));
-  return impl_->operators.activationsDescription(target.kvLayout, target.attentionQueryHeads, contextTokens, paged, impl_->relativeAttention);
+  return impl_->operators.activationsDescription(target.kvLayout, target.attentionQueryHeads, contextTokens,
+                                                  target.pagedAttentionVariants(impl_->relativeAttention),
+                                                  impl_->relativeAttention);
 }
 
 WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
@@ -5376,8 +5555,9 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
 
 ModelMemoryActual Runtime::actualRuntimeMemory() const {
   const QwenTargetScratchBytes target = impl_->targetModel->allocatedScratchBytes();
+  const uint64_t draft = impl_->dsparkModel ? impl_->dsparkModel->allocatedScratchBytes() : 0;
   return {impl_->states.actualAllocatedBytes(), impl_->prefillArena->bytes() + target.prefill,
-          impl_->decodeArena->bytes() + target.decode, impl_->states.stagingBytes()};
+          impl_->decodeArena->bytes() + target.decode + draft, impl_->states.stagingBytes()};
 }
 
 void Runtime::setAneFfn(ops::AneFfn *split) {
@@ -5446,7 +5626,7 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
   const uint64_t tables = decodePageTableBytes(geometry, operators, 1);
   return {states.laneBytes(),
           plannedPrefillBytes(geometry, operators),
-          plannedDecodeBytes(geometry, operators),
+          plannedDecodeBytes(geometry, operators) + geometry.target.draftScratchBytes,
           geometry.target.lanes,
           tables,
           decodePageTableBytes(geometry, operators, geometry.target.kvLayout.blockPages()) - tables,
@@ -5465,7 +5645,15 @@ ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
   const auto geometry = [&](bool sharded) {
     return RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes, sharded);
   };
-  return memoryPlanOf(model.descriptor, stateFormat, geometry(false), geometry(true), shardedSelection, operators);
+  ModelMemoryPlan plan =
+      memoryPlanOf(model.descriptor, stateFormat, geometry(false), geometry(true), shardedSelection, operators);
+  // DSpark's scratch is its own (DSparkDraft::scratchBytes), which its
+  // weights size, as a plan before they load reads them
+  // (QwenTargetGeometry::draftScratchBytes).
+  if (const auto *deepseek = std::get_if<DeepSeek41Weights>(&model.target); model.dspark && deepseek)
+    plan.sharedDecodePlannedAllocatedBytes +=
+        DSparkDraft::scratchBytes(*model.dspark, deepseek->logitsProjection, operators);
+  return plan;
 }
 
 ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor, const QwenTargetGeometry &target,

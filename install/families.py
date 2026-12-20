@@ -26,8 +26,8 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
+from server.chat_format import DEEPSEEK, FLINT, INKLING2, QWEN, ChatFormat
+from server.images import DEEPSEEK41_IMAGES, INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
 
@@ -56,6 +56,9 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+# What DeepSeek publishes with its models: temperature 1.0, top_p 1.0, and no
+# top_k.
+DEEPSEEK_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 
 
 @dataclass(frozen=True)
@@ -119,8 +122,10 @@ class ModelFamily:
     name: str
     # The repository of the DFlash2 draft released for the family, as its
     # release publishes it (config.json and BF16 safetensors). Installations
-    # follow its default branch as they follow the target's.
-    draft_repo: str
+    # follow its default branch as they follow the target's. None while no
+    # draft is released for the family: an installation decodes without one
+    # unless --draft-model names one.
+    draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
     chat_format: ChatFormat
@@ -157,6 +162,10 @@ class ModelFamily:
     # tiktoken tokenizer (TokenizerRelease); None where a target must hold a
     # tokenizer.json.
     tokenizer_release: TokenizerRelease | None = None
+    # Whether the family's drafts are DSpark GGUFs, the one dspark*.gguf file
+    # of a repository or a local file (DeepSeek-V4.1-Flash's own drafter),
+    # rather than DFlash2 checkpoints.
+    dspark: bool = False
 
 
 FAMILIES = (
@@ -204,6 +213,19 @@ FAMILIES = (
         image_format=INKLING_IMAGES,
         projectors=("BF16", "F32", "F16", "Q8_0"),
         text_fallback=True,
+    ),
+    # Its vision tower is a deepseek41v BF16/F32 projector beside its GGUFs,
+    # with text fallback when a repo ships none; an installation decodes
+    # without its DSpark drafter unless --draft-model names one.
+    ModelFamily(
+        "DeepSeek-V4.1-Flash",
+        None,
+        DEEPSEEK,
+        DEEPSEEK_SAMPLING,
+        image_format=DEEPSEEK41_IMAGES,
+        projectors=("BF16", "F32"),
+        text_fallback=True,
+        dspark=True,
     ),
 )
 

@@ -25,6 +25,15 @@ FACTOR = PATCH * MERGE
 # Inkling 2's tower: 20-pixel patches, merged 2x2 into one token of 40x40.
 INKLING_PATCH = 20
 INKLING_FACTOR = INKLING_PATCH * MERGE
+# DeepSeek-V4.1's tower: 14-pixel patches, merged 3x3 into one aligner token
+# of 42x42, padded with neutral grey (127, 127, 127).
+DEEPSEEK41_PATCH = 14
+DEEPSEEK41_MERGE = 3
+DEEPSEEK41_FACTOR = DEEPSEEK41_PATCH * DEEPSEEK41_MERGE
+DEEPSEEK41_MIN_PIXELS = 295_936
+DEEPSEEK41_MAX_N_TOKEN = 1024
+DEEPSEEK41_MAX_PATCHES = 16_384
+DEEPSEEK41_PAD_COLOUR = (127, 127, 127)
 # The 8-pixel checkerboard of light and darker grey Inkling's preprocessing
 # composites a transparent image onto (transformers' Inkling2ImageProcessor).
 CHECKERBOARD = 8
@@ -81,10 +90,16 @@ class PreparedImage:
     # whole tokens; zero, the whole grid.
     content_height: int = 0
     content_width: int = 0
+    span_tokens: int | None = None
+    # The rule the engine holds its span to (protocol.ImageSpan.span_rule):
+    # merge2, or deepseek41 for DeepSeek-V4.1's framed 3x3 merge.
+    span_rule: str = "merge2"
 
     @property
     def tokens(self) -> int:
-        """Merged language tokens the image occupies."""
+        """Language tokens the image occupies."""
+        if self.span_tokens is not None:
+            return self.span_tokens
         return (self.grid_height // MERGE) * (self.grid_width // MERGE)
 
 
@@ -412,6 +427,126 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
     )
 
 
+def _deepseek41_solve_resize(
+    height: int, width: int, max_n_token: int
+) -> tuple[int, int]:
+    """Largest aspect-preserving patch-aligned pixel size fitting max_n_token."""
+    aspect = height / width
+    max_w_float = math.sqrt((max_n_token - 2) / aspect + 0.25) - 0.5
+    max_h_float = max_w_float * aspect
+    if max_w_float < 1.0:
+        return (max_n_token - 2) // 2 * DEEPSEEK41_FACTOR, DEEPSEEK41_FACTOR
+    if max_h_float < 1.0:
+        return DEEPSEEK41_FACTOR, (max_n_token - 3) * DEEPSEEK41_FACTOR
+    beta = min(
+        math.floor(max_w_float) * DEEPSEEK41_FACTOR / width,
+        math.floor(max_h_float) * DEEPSEEK41_FACTOR / height,
+    )
+    return (
+        max(
+            DEEPSEEK41_PATCH,
+            math.floor(height * beta / DEEPSEEK41_PATCH) * DEEPSEEK41_PATCH,
+        ),
+        max(
+            DEEPSEEK41_PATCH,
+            math.floor(width * beta / DEEPSEEK41_PATCH) * DEEPSEEK41_PATCH,
+        ),
+    )
+
+
+def deepseek41_grid(
+    height: int, width: int, max_pixels: int
+) -> tuple[int, int, int, int]:
+    """DeepSeek-V4.1's (n_llm_h, n_llm_w, best_height, best_width) for an
+    image within max_pixels and 1,024 span tokens."""
+    if height <= 0 or width <= 0:
+        raise ImageError("image dimensions must be positive")
+    if not MIN_PIXELS <= max_pixels <= MAX_PIXELS:
+        raise ImageError("invalid image pixel budget")
+    cell_pixels = DEEPSEEK41_FACTOR * DEEPSEEK41_FACTOR
+    max_n_token = min(DEEPSEEK41_MAX_N_TOKEN, max(16, max_pixels // cell_pixels))
+    min_pixels = min(DEEPSEEK41_MIN_PIXELS, max_n_token * cell_pixels, max_pixels)
+    scaled_w, scaled_h = width, height
+    if 0 < scaled_w * scaled_h < min_pixels:
+        ratio = (min_pixels / (scaled_w * scaled_h)) ** 0.5
+        scaled_w = max(1, int(scaled_w * ratio))
+        scaled_h = max(1, int(scaled_h * ratio))
+    best_w = math.ceil(scaled_w / DEEPSEEK41_PATCH) * DEEPSEEK41_PATCH
+    best_h = math.ceil(scaled_h / DEEPSEEK41_PATCH) * DEEPSEEK41_PATCH
+    n_llm_h = math.ceil((best_h // DEEPSEEK41_PATCH) / DEEPSEEK41_MERGE)
+    n_llm_w = math.ceil((best_w // DEEPSEEK41_PATCH) / DEEPSEEK41_MERGE)
+    if (
+        n_llm_h * (n_llm_w + 1) + 2 > max_n_token
+        or best_w * best_h > max_pixels
+        or (best_w // DEEPSEEK41_PATCH) * (best_h // DEEPSEEK41_PATCH)
+        > DEEPSEEK41_MAX_PATCHES
+    ):
+        best_h, best_w = _deepseek41_solve_resize(scaled_h, scaled_w, max_n_token)
+        while best_w * best_h > max_pixels and (
+            best_w > DEEPSEEK41_PATCH or best_h > DEEPSEEK41_PATCH
+        ):
+            if best_w >= best_h and best_w > DEEPSEEK41_PATCH:
+                best_w -= DEEPSEEK41_PATCH
+            else:
+                best_h -= DEEPSEEK41_PATCH
+        n_llm_h = math.ceil((best_h // DEEPSEEK41_PATCH) / DEEPSEEK41_MERGE)
+        n_llm_w = math.ceil((best_w // DEEPSEEK41_PATCH) / DEEPSEEK41_MERGE)
+    return n_llm_h, n_llm_w, best_h, best_w
+
+
+def prepare_deepseek41(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
+    """Decode, EXIF-upright, pad on neutral grey (127, 127, 127) and chunk into
+    14-pixel patches for DeepSeek-V4.1's 3x3 aligner. Its grid is its own
+    upright sides' (deepseek41_grid), which a JPEG decoded reduced (_open)
+    keeps: the decode is no smaller than the grid of either orientation, as
+    the sides turn only once it is open."""
+    from PIL import Image, ImageOps
+
+    stored = []
+
+    def size(height, width):
+        stored[:] = (height, width)
+        _, _, high, wide = deepseek41_grid(height, width, max_pixels)
+        _, _, turned_high, turned_wide = deepseek41_grid(width, height, max_pixels)
+        return max(high, turned_wide), max(wide, turned_high)
+
+    try:
+        decoded, _ = _open(payload, size)
+        with decoded:
+            height, width = stored
+            if _upright(decoded):
+                height, width = width, height
+            if decoded.has_transparency_data:
+                rgba = decoded.convert("RGBA")
+                image = Image.new("RGB", rgba.size, DEEPSEEK41_PAD_COLOUR)
+                image.paste(rgba, mask=rgba)
+            else:
+                image = decoded.convert("RGB")
+            n_llm_h, n_llm_w, best_h, best_w = deepseek41_grid(
+                height, width, max_pixels
+            )
+            image = ImageOps.pad(image, (best_w, best_h), color=DEEPSEEK41_PAD_COLOUR)
+            pixels = image.tobytes()
+    except ImageError:
+        raise
+    except Exception as error:
+        raise ImageError(UNPROCESSABLE) from error
+    grid_height = best_h // DEEPSEEK41_PATCH
+    grid_width = best_w // DEEPSEEK41_PATCH
+    span_tokens = n_llm_h * (n_llm_w + 1) + 2
+    digest_lo, digest_hi = _digest(grid_height, grid_width, pixels)
+    return PreparedImage(
+        grid_height,
+        grid_width,
+        pixels,
+        digest_lo,
+        digest_hi,
+        DEEPSEEK41_PATCH,
+        span_tokens=span_tokens,
+        span_rule="deepseek41",
+    )
+
+
 @dataclass(frozen=True)
 class ImageFormat:
     """How a family's vision tower takes an image: the side of its grid's
@@ -429,6 +564,9 @@ class ImageFormat:
 
 QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare)
 INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
+DEEPSEEK41_IMAGES = ImageFormat(
+    "deepseek41", DEEPSEEK41_PATCH, prepare_deepseek41, defaulted=True
+)
 
 
 class ImageCache:

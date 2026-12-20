@@ -1103,7 +1103,7 @@ def make_frontend(
     # with thinking or without.
     options.setdefault("sampling_defaults", dataclasses.asdict(families.QWEN_SAMPLING))
     if chat_templates is None:
-        chat_templates = ChatTemplates(tokenizer)
+        chat_templates = ChatTemplates(tokenizer, efforts=chat_format.efforts)
     return request_frontend.Frontend(
         tokenizer,
         backend,

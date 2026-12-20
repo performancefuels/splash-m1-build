@@ -1,10 +1,12 @@
 // GPU time of one sparse MoE layer in GGUF formats through ops::MoE, the numbers behind the MoE plans of ops/MoE.cpp,
 // at the 35B's shape (hidden 2048, 256 experts, top 8, intermediate 512), Qwen3.8-Flash-Next's (hidden 2560, 512
 // experts, top 10, intermediate 640), Flint's (hidden 2048, 256 experts, top 6 by a sigmoid router, intermediate
-// 512, an ungated shared expert of two 512-wide slices) or HxIxExK's (hidden H, intermediate I, E experts, top K,
-// routed as the 35B's), by default in the 35B UD-Q4_K_M's formats (Q4_K gate/up and Q5_K down experts, a Q8_0
-// shared expert) with an F32 router:
-//   gguf-moe-benchmark <metallib> [35b|flash-next|flint|inkling|HxIxExK] [rounds] [gate/up format] [down format]
+// 512, an ungated shared expert of two 512-wide slices), DeepSeek-V4.1-Flash's (hidden 5120, 384 experts, top 6 by a
+// sqrt-softplus router, intermediate 2304, an ungated shared expert) or HxIxExK's (hidden H, intermediate I, E
+// experts, top K, routed as the 35B's), by default in the 35B UD-Q4_K_M's formats (Q4_K gate/up and Q5_K down
+// experts, a Q8_0 shared expert) with an F32 router:
+//   gguf-moe-benchmark <metallib> [35b|flash-next|flint|inkling|deepseek|HxIxExK] [rounds] [gate/up format]
+//                      [down format]
 //                      [shared format]
 // - decode steps of one lane of 1, 2 and 4 rows and of one to four lanes of 8 rows on the device's plan, each row
 //   routed to top-k experts drawn at random from all of them (random) or, per lane of 8 rows, from a pool of three
@@ -125,11 +127,17 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
   const QuantizedSegment sharedGateSegment =
       shape.sharedGate ? floatSegment(backend, sharedGate, 1, H) : QuantizedSegment{};
   const std::vector<float> scales(3 * E, 1.0f), bias(E, 0.0f);
+  // A sqrt-softplus router's selection bias, none.
+  const MetalBuffer selectionBias =
+      shape.router == splash::ops::MoeRouter::SqrtSoftplusNormalized
+          ? backend.allocateBuffer(uint64_t{E} * sizeof(float), BufferStorage::Shared, "selection-bias")
+          : MetalBuffer{};
+  if (selectionBias) std::memset(selectionBias.contents(), 0, uint64_t{E} * sizeof(float));
   // A block without a shared expert (Inkling's) binds no shared planes: addExperts binds the slot table there.
   const auto shared = [&](uint32_t rows, uint32_t k) {
     return shape.sharedSlices ? planes(sharedFormat, shape.sharedSlices * rows, k) : QuantizedSegment{};
   };
-  BlockMoeWeights gguf{routerSegment, sharedGateSegment,
+  BlockMoeWeights gguf{routerSegment, sharedGateSegment, selectionBias, {},
                        {planes(gateUpFormat, E * I, H), shared(I, H)},
                        {planes(gateUpFormat, E * I, H), shared(I, H)},
                        {planes(downFormat, E * H, I), shared(H, I)},
@@ -631,15 +639,25 @@ int main(int argc, const char *argv[]) {
               down = count > 5 ? fmtNamed(args[5]) : int8 ? mlx : inkling ? NVFP464 : Q5K,
               shared = count > 6 ? fmtNamed(args[6]) : int8 ? mlx : Q80;
     if (count < 2 || count > 7 ||
-        (shapeName != "35b" && shapeName != "flash-next" && shapeName != "flint" && !inkling && !sized) ||
+        (shapeName != "35b" && shapeName != "flash-next" && shapeName != "flint" && !inkling &&
+         shapeName != "deepseek" && !sized) ||
         gateUp == FMT_COUNT || down == FMT_COUNT || shared == FMT_COUNT) {
-      std::cerr << "usage: gguf-moe-benchmark <metallib> [tiles|int8|partitions|chained] [35b|flash-next|flint|inkling|HxIxExK] [rounds] "
+      std::cerr << "usage: gguf-moe-benchmark <metallib> [tiles|int8|partitions|chained] "
+                   "[35b|flash-next|flint|inkling|deepseek|HxIxExK] [rounds] "
                    "[gate/up format] [down format] [shared format]\n";
       return 2;
     }
-    const bool flashNext = shapeName == "flash-next", flint = shapeName == "flint";
-    const uint32_t H = sized ? custom[0] : flashNext ? 2560 : 2048, I = sized ? custom[1] : flashNext ? 640 : 512;
-    MoeShape shape{H, sized ? custom[2] : flashNext ? 512u : 256u, sized ? custom[3] : flashNext ? 10u : flint ? 6u : 8u, I};
+    const bool flashNext = shapeName == "flash-next", flint = shapeName == "flint", deepseek = shapeName == "deepseek";
+    // DeepSeek-V4.1-Flash's (hidden 5120, 384 experts, top 6, intermediate
+    // 2304, one ungated shared expert, a sqrt-softplus router).
+    const uint32_t H = sized ? custom[0] : deepseek ? 5120 : flashNext ? 2560 : 2048,
+                   I = sized ? custom[1] : deepseek ? 2304 : flashNext ? 640 : 512;
+    MoeShape shape{H, sized ? custom[2] : deepseek ? 384u : flashNext ? 512u : 256u,
+                   sized ? custom[3] : flashNext ? 10u : flint || deepseek ? 6u : 8u, I};
+    if (deepseek) {
+      shape.router = splash::ops::MoeRouter::SqrtSoftplusNormalized;
+      shape.sharedGate = false;
+    }
     if (flint) {
       shape.router = splash::ops::MoeRouter::SigmoidNormalized;
       shape.sharedSlices = 2;

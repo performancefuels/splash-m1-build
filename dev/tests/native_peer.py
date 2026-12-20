@@ -182,7 +182,7 @@ def _words(payload: bytes, offset: int, count: int) -> tuple[int, ...]:
     return struct.unpack_from(f"<{count}I", payload, offset)
 
 
-def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
+def _decode_request(payload: bytes, patch: int, span_rule: str) -> wire.RequestFrame:
     (
         request_id,
         priority,
@@ -231,6 +231,7 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
                 content_height,
                 content_width,
                 patch,
+                span_rule,
             )
         )
     spans = tuple(spans)
@@ -267,15 +268,16 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
 
 
 def decode_client_frame(
-    frame_type: int, payload: bytes, patch: int = 16
+    frame_type: int, payload: bytes, patch: int = 16, span_rule: str = "merge2"
 ) -> wire.ClientMessage:
     """One client frame's message, read as the engine reads it but without
-    checking the rules the server's encoder already enforced. patch is the
-    side of an image's patch, the served tower's, which the engine knows and
-    the frame does not state: Qwen's 16 pixels, Inkling's 20."""
+    checking the rules the server's encoder already enforced. patch and
+    span_rule are the served tower's, which the engine knows and the frame
+    does not state: Qwen's 16 pixels, Inkling's 20 and DeepSeek-V4.1's 14;
+    DeepSeek-V4.1's deepseek41 spans, the others' merge2."""
     match frame_type:
         case wire.FrameType.REQUEST:
-            return _decode_request(payload, patch)
+            return _decode_request(payload, patch, span_rule)
         case wire.FrameType.CANCEL:
             return wire.CancelFrame(*_ID.unpack(payload))
         case wire.FrameType.MASK_RESPONSE:
@@ -309,10 +311,11 @@ def decode_client_frame(
 class ClientFrameReader:
     """Splits the server's byte stream into client frames."""
 
-    def __init__(self, patch: int = 16):
+    def __init__(self, patch: int = 16, span_rule: str = "merge2"):
         self._buffer = bytearray()
-        # The served tower's patch side (decode_client_frame).
+        # The served tower's patch side and span rule (decode_client_frame).
         self._patch = patch
+        self._span_rule = span_rule
 
     def feed(self, data) -> list[tuple[wire.ClientMessage, bytes]]:
         """Each complete frame in what has arrived so far, as its message and
@@ -333,7 +336,10 @@ class ClientFrameReader:
             frames.append(
                 (
                     decode_client_frame(
-                        frame_type, raw[wire.FRAME_HEADER_BYTES :], self._patch
+                        frame_type,
+                        raw[wire.FRAME_HEADER_BYTES :],
+                        self._patch,
+                        self._span_rule,
                     ),
                     raw,
                 )

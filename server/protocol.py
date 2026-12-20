@@ -283,9 +283,14 @@ class ImageSpan:
     the prepared pixels, the image's own pixels at its top left before the
     padding to that grid (zero: the whole grid), and a 128-bit digest of that
     content. Placeholder token ids are identical for every image, so cache
-    identity keys on spans. patch, the side of a grid patch in pixels, is the
-    served tower's, which the engine knows: it is not part of the frame. A
-    request carries no pixels: the engine asks for those of the images it
+    identity keys on spans. patch, the side of a grid patch in pixels, and
+    span_rule, how the tower's tokens follow from the grid, are the served
+    tower's, which the engine knows: they are not part of the frame. merge2
+    is Qwen's and Inkling's 2x2 merge of an even-sided grid; deepseek41 is
+    DeepSeek-V4.1's 3x3 merge of the grid padded to multiples of 3, with a
+    newline token after each row and start and end tokens
+    (ops::ImageGrid::spanTokens).
+    A request carries no pixels: the engine asks for those of the images it
     encodes (PixelsRequestEvent), each sent in a frame of its own
     (ImagePixelsFrame).
     """
@@ -299,6 +304,7 @@ class ImageSpan:
     content_height: int = 0
     content_width: int = 0
     patch: int = 16
+    span_rule: str = "merge2"
 
     @property
     def pixel_bytes(self) -> int:
@@ -901,15 +907,24 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
         _u64(span.digest_hi, "image digest")
         content_height = _u32(span.content_height, "image content height")
         content_width = _u32(span.content_width, "image content width")
-        if (
-            grid_height < 2
-            or grid_width < 2
-            or grid_height % 2
-            or grid_width % 2
-            or grid_height * grid_width > MAX_IMAGE_PATCHES
-        ):
-            raise ValueError("image grid must be even-sided and within the patch limit")
-        if tokens != (grid_height // 2) * (grid_width // 2):
+        if span.span_rule == "deepseek41":
+            valid = grid_height >= 1 and grid_width >= 1
+            merged = -(-grid_height // 3) * (-(-grid_width // 3) + 1) + 2
+            shape = "non-empty"
+        elif span.span_rule == "merge2":
+            valid = (
+                grid_height >= 2
+                and grid_width >= 2
+                and not grid_height % 2
+                and not grid_width % 2
+            )
+            merged = (grid_height // 2) * (grid_width // 2)
+            shape = "even-sided"
+        else:
+            raise ValueError(f"unknown image span rule {span.span_rule!r}")
+        if not valid or grid_height * grid_width > MAX_IMAGE_PATCHES:
+            raise ValueError(f"image grid must be {shape} and within the patch limit")
+        if tokens != merged:
             raise ValueError("image span tokens must equal the merged grid size")
         if (
             content_height > grid_height * span.patch

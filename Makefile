@@ -268,6 +268,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/ExecutionPlans.cpp \
 	runtime/ops/GDN.cpp \
 	runtime/ops/InklingVision.cpp \
+	runtime/ops/DeepSeek41Vision.cpp \
 	runtime/ops/Linear.cpp \
 	runtime/ops/LinearGguf.cpp \
 	runtime/ops/Trellis.cpp \
@@ -276,6 +277,12 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/MoE.cpp \
 	runtime/ops/Normalization.cpp \
 	runtime/ops/HyperConnection.cpp \
+	runtime/ops/ManifoldHyperConnection.cpp \
+	runtime/ops/LatentAttention.cpp \
+	runtime/ops/Engram.cpp \
+	runtime/ops/DSparkMarkov.cpp \
+	runtime/ops/LatentIndex.cpp \
+	runtime/ops/LatentRotation.cpp \
 	runtime/ops/NgramEmbedding.cpp \
 	runtime/ops/ShortConvolution.cpp \
 	runtime/ops/BlockResidualMix.cpp \
@@ -320,6 +327,10 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/Status.cpp \
 	runtime/model/WeightStore.cpp \
 	runtime/model/GgufFile.cpp \
+	runtime/model/DeepSeek41.cpp \
+	runtime/model/DeepSeek41Target.cpp \
+	runtime/model/DSpark.cpp \
+	runtime/model/DSparkDraft.cpp \
 	runtime/model/GgufImage.cpp \
 	runtime/model/GgufTarget.cpp \
 	runtime/model/SafetensorsImage.cpp \
@@ -350,6 +361,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Inkling2LoopSteps.cpp \
 	runtime/model/Inkling2LoopTarget.cpp \
 	runtime/model/InklingVision.cpp \
+	runtime/model/DeepSeek41Vision.cpp \
 	runtime/model/QwenVision.cpp \
 	runtime/model/VisionPreparation.cpp \
 	runtime/model/VisionLoader.cpp \

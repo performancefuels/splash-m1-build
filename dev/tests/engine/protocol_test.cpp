@@ -923,6 +923,25 @@ void testPromptAndImageSpanRejections() {
   CHECK(test, decoded && std::get<RequestFrame>(std::move(*decoded.value)) == wide);
   ProtocolLimits none = inkling;
   none.imagePatchPixels = 0;
+  // DeepSeek-V4.1's 14-pixel patches allow arbitrary patch sides and merge 3x3
+  // with start, per-row newline, and end delimiter tokens.
+  ProtocolLimits deepseek;
+  deepseek.imagePatchPixels = 14;
+  deepseek.visionTower = splash::ops::VisionTower::DeepSeek41;
+  RequestFrame dsImg = withSpan([](ImageSpan &span) {
+    span.gridHeight = 4;
+    span.gridWidth = 5;
+    span.tokens = 2 * (2 + 1) + 2;
+  });
+  dsImg.promptTokens.assign(16, 129264);
+  // A request carries no pixels: they come as the engine asks for them.
+  auto decodedDs = decodeClient(peer::serialize(dsImg), deepseek);
+  CHECK(test, decodedDs && std::get<RequestFrame>(std::move(*decodedDs.value)) == dsImg);
+  // The default tower's even-sided rule refuses the same span.
+  expectRequestIssue(test, dsImg, IssueCode::InvalidCount);
+  RequestFrame badDsTokens = dsImg;
+  badDsTokens.imageSpans[0].tokens = 4;
+  expectRequestIssue(test, badDsTokens, IssueCode::InvalidCount, deepseek);
   CHECK(test, validateLimits(none).has_value());
 }
 
