@@ -45,7 +45,7 @@ public:
   // The request goes on with `lane` at its next attempt.
   void keep(uint64_t request, uint32_t lane) noexcept { kept_ = Kept{request, lane}; }
 
-  // The request's preparation is over: its lane was granted, or refused.
+  // The request's preparation is over: its lane was granted.
   void release(uint64_t request) noexcept {
     if (kept_ && kept_->request == request)
       kept_.reset();

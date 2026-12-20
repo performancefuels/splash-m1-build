@@ -628,11 +628,15 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   // of a request in one attempt did, from the third screenshot on. Until the
   // lane holds them all the request has no lane, and the engine tries again
   // in a step of its own (StateFailure::ConcurrencyLimit sets no wait limit).
+  // A refused step waits for memory within the engine's limit and keeps the
+  // lane and what it holds: dropping them restarted at the first image, and
+  // a request whose every later step the host refused right after a pass
+  // encoded that image again for ever.
   // The attempt that grants the lane encodes none, so that no step holds both
   // an image and the first prefill command.
   const auto images = model_.prepareImage(request, lane);
   if (!images.admission) {
-    preparation_.release(request.id);
+    preparation_.keep(request.id, lane);
     return {.lane = {}, .failure = StateFailure::MemoryPressure, .allocationFailure = images.admission.failure};
   }
   if (images.encoded) {

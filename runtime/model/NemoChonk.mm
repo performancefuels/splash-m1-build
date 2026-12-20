@@ -2831,8 +2831,9 @@ NemoImageStep NemoChonk::prepareImage(const ModelRequest &request, uint32_t lane
   if (next && model.visionWeights) {
     const uint64_t peak = retained + alignUp(request.images[*next].pixelBytes(imagePatchPixels));
     static_cast<void>(model.expertStore->releaseToFloor());
+    // A refused step encodes nothing, and the images earlier steps encoded
+    // stay with the lane for the retry (ResidentDecoder::resume).
     const auto result = model.visionWeights->withTemporaryBuffers(model.visionAdmission, peak, encode);
-    if (!result) dropImages(laneIndex);
     return {.admission = result, .encoded = static_cast<bool>(result)};
   }
   encode();

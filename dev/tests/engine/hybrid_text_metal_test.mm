@@ -1801,6 +1801,83 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
   for (const auto &item : items) decoder.end(item.requestId);
 }
 
+// A refused image step leaves the request's earlier steps in place. The
+// host refuses the second image's step once, as it does right after a pass
+// while its counters still show the last one's weights; the retry encodes
+// that image, not the first again, and the next attempt starts the request.
+// Its embeddings give the first token of a start that was never refused.
+void verifyImageStepsAfterRefusal(MetalBackend &backend, const std::filesystem::path &directory) {
+  using splash::StateFailure;
+  using splash::model::ResidentDecoder;
+  const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
+  uint32_t admissions = 0, refused = 0;
+  ResidentDecoder decoder(backend, directory, 256, 4, 1, true,
+                          {.memoryBytes = floor,
+                           .floorBytes = floor,
+                           .visionAdmission = [&](uint64_t, const std::function<void()> &allocate) -> AllocationResult {
+                             if (++admissions == refused) return AllocationFailure::HostPressure;
+                             allocate();
+                             return {};
+                           }});
+  const uint32_t prompt[] = {1, 3, 10, 13, 2048, 10, 13, 4};
+  const auto span = [](uint32_t offset, uint64_t digest) {
+    return splash::ImageSpan{.offset = offset, .tokens = 1, .gridHeight = 2, .gridWidth = 2, .digestLo = digest,
+                             .rowSeparators = ResidentDecoder::imageRowSeparators};
+  };
+  const splash::ImageSpan images[] = {span(2, 1), span(5, 2)};
+  const auto bytes = images[0].pixelBytes(ResidentDecoder::imagePatchPixels);
+  std::vector<uint8_t> pixels(2 * bytes, 40);
+  std::fill(pixels.begin() + static_cast<ptrdiff_t>(bytes), pixels.end(), uint8_t{200});
+  const uint32_t pages[] = {0};
+  // Attempts until the lane is granted, then the first token of greedy decode.
+  const auto run = [&](uint64_t id, std::vector<StateFailure> &failures) {
+    splash::ModelRequest request{};
+    request.id = id;
+    request.prompt = prompt;
+    request.images = images;
+    request.imagePixels = pixels;
+    request.maxNewTokens = 4;
+    request.flags = splash::RequestIgnoreEndOfSequence;
+    request.sampling.topK = 1;
+    for (;;) {
+      const auto admission = decoder.begin(request);
+      if (admission.granted()) break;
+      failures.push_back(admission.failure);
+      require(failures.size() <= 4, "image preparation never granted the lane");
+    }
+    std::array<splash::ModelBatchItem, 1> items{};
+    items[0].requestId = id;
+    items[0].pageTable = pages;
+    items[0].tokenCount = std::size(prompt);
+    items[0].inputTokens = prompt;
+    splash::BatchPlan plan{};
+    plan.kind = splash::WorkKind::Prefill;
+    static_cast<void>(decoder.submit(plan, items, {})->wait());
+    items[0].logicalPosition = std::size(prompt);
+    items[0].inputTokens = {};
+    items[0].tokenCount = 1;
+    plan.kind = splash::WorkKind::Decode;
+    const auto result = decoder.submit(plan, items, {})->wait();
+    require(result[0].failure.empty() && !result[0].outputTokens.empty(), "image request decode failed");
+    decoder.end(id);
+    return result[0].outputTokens.front();
+  };
+  std::vector<StateFailure> clean;
+  const uint32_t expected = run(1, clean);
+  require(clean == std::vector{StateFailure::ConcurrencyLimit, StateFailure::ConcurrencyLimit} && admissions == 2,
+          "two images did not take one step each");
+  admissions = 0;
+  refused = 2;
+  std::vector<StateFailure> retried;
+  const uint32_t token = run(2, retried);
+  require(retried == std::vector{StateFailure::ConcurrencyLimit, StateFailure::MemoryPressure,
+                                 StateFailure::ConcurrencyLimit},
+          "a refused image step lost the images encoded before it");
+  require(admissions == 3, "a refused image step encoded an image again");
+  require(token == expected, "images kept across a refused step changed the first token");
+  std::cout << "image steps after a refusal passed\n";
+}
+
 // Verify external DFlash2 draft model wired into ResidentDecoder:
 // exact greedy parity against direct 1-row NemoChonk decode, lossless sampled
 // decode with DFlash2 proposals, and hybrid prefix-cache restore parity.
@@ -1926,10 +2003,14 @@ void verifyExternalDFlash(MetalBackend &backend, const std::filesystem::path &na
 
 int main(int argc, char **argv) {
   try {
-    if (argc < 2 || argc > 5 || (argc == 4 && std::string_view(argv[3]) != "streamed") ||
+    if (argc < 2 || argc > 5 || (argc == 4 && std::string_view(argv[3]) != "streamed" && std::string_view(argv[3]) != "images") ||
         (argc == 5 && std::string_view(argv[3]) != "dflash"))
-      throw std::invalid_argument("usage: hybrid-text METALLIB [NANO_DIRECTORY [streamed | dflash DRAFT_DIR]]");
+      throw std::invalid_argument("usage: hybrid-text METALLIB [NANO_DIRECTORY [streamed | images | dflash DRAFT_DIR]]");
     MetalBackend backend(argv[1]);
+    if (argc == 4 && std::string_view(argv[3]) == "images") {
+      verifyImageStepsAfterRefusal(backend, argv[2]);
+      return 0;
+    }
     temporaryVisionWeights(backend);
     // Delta, sparse attention and the two expert projections share
     // scratch. Even a full-length score tile should fit the same arena.
