@@ -804,7 +804,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
     if (!sequence.auxiliaryIn || sequence.pageTables.size() != 1)
       throw std::invalid_argument("DeepSeek-V4.1 decode lane without its state");
     Rows lane_{.rowBegin = lane * stride,
-               .rows = stride,
+               .rows = lanes == 1 ? rows : stride,
                .committed = committed,
                .lane = lane,
                .pageTable = sequence.pageTables.front(),

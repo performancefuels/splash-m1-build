@@ -295,15 +295,12 @@ class WeightFile;
                                                             const QwenTargetGeometry &geometry,
                                                             uint32_t prefillChunks, uint64_t tableRowBytes,
                                                             bool simdgroupMma = false);
-// The rows of each lane of a decode step `step` in DeepSeek-V4.1's own layout
-// of its lanes' rows (DeepSeek41Target): its lane cap, the most rows its
-// packed layout gives a lane, whatever rows the step takes, so that a lane's
-// rows are computed alike whether a draft proposes them or not (a step's
-// projections and MoE plans follow its rows). DSpark's commit reads the
-// target's captured rows so.
+// DSpark capture, lane packing and commit always address lanes by their cap.
 [[nodiscard]] constexpr uint32_t deepSeek41LaneStride(const ops::StepRows &step) noexcept { return step.laneCap; }
+// One lane's live length is known on the host. With several lanes only the
+// device knows their individual lengths, so every lane keeps its whole span.
 [[nodiscard]] constexpr uint32_t deepSeek41DecodeRows(const ops::StepRows &step) noexcept {
-  return step.lanes * deepSeek41LaneStride(step);
+  return step.lanes == 1 ? step.rows : step.lanes * deepSeek41LaneStride(step);
 }
 // The Engram rows a step stages and the read-ahead may have queued
 // (SparseRowStoreOptions::stageRows and prefetchRows).

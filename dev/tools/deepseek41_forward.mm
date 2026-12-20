@@ -469,7 +469,7 @@ public:
                               parts, out, heads, keyStride, 1.0f / std::sqrt(float(latent)), R);
     ops::LatentRotation::add(second, out, true, layer.queryNorm.buffer, freqs, positions_, rotatedBack,
                              {heads, latent, pairs, true, round(ops::LatentRounding::Fp8), false, 0.0f}, R);
-    if (!(decode_ && R == 1 && ops::addSingleOutputA(second, operators_.linear(), layer.outputA, rotatedBack, joined))) {
+    if (!(decode_ && ops::addSingleOutputA(second, operators_.linear(), layer.outputA, rotatedBack, joined, R))) {
       for (uint32_t g = 0; g < d_.outputGroups; ++g) {
         ops::RowCopy::add(second, rotatedBack, {0, layout_.attentionWidth, g * groupWidth}, groupInput,
                           {0, groupWidth, 0}, R, groupWidth);

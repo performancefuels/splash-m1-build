@@ -159,7 +159,7 @@ void checkLayout() {
 }
 
 void served(MetalBackend &backend, const model::GgufFile &file) {
-  constexpr uint32_t G = 8, K = 4096, N = 1024, H = 5120, I = 2304, E = 6, cap = servedStep.laneCap;
+  constexpr uint32_t G = 8, K = 4096, N = 1024, H = 5120, I = 2304, E = 8, cap = servedStep.laneCap;
   const ops::ExecutionPlans plans(backend.capabilities(), ops::Int8Activations::On);
   const auto &linear = plans.linear();
   const auto poison = [&](uint32_t width) {
@@ -174,8 +174,9 @@ void served(MetalBackend &backend, const model::GgufFile &file) {
     auto w = planes(backend, file, "blk.10.attn_output_a.weight", Q5K, N, K, g * N);
     groups.emplace_back(N, K, ops::BlockWeights{{w}});
   }
-  // Keep six experts resident, all selected, without allocating a full model.
-  const ops::MoeShape shape{.hiddenSize=H, .experts=E, .expertsPerToken=E, .expertIntermediateSize=I,
+  // Router projections require a multiple of eight outputs. Keep one tile
+  // resident and select six routed experts as the served checkpoint does.
+  const ops::MoeShape shape{.hiddenSize=H, .experts=E, .expertsPerToken=6, .expertIntermediateSize=I,
                             .router=ops::MoeRouter::SqrtSoftplusNormalized, .routeScale=1.5f,
                             .swigluLimit=10.0f, .sharedGate=false};
   const auto expert = [&](std::string name, uint32_t n, uint32_t k) {
@@ -204,6 +205,7 @@ void served(MetalBackend &backend, const model::GgufFile &file) {
     joined[arm] = zeros(backend, cap*G*N*2, "joined");
     if (!ops::addSingleOutputA(graph, linear, groups, heads, joined[arm], rows)) {
       const auto plan = linear.plan(groups.front(), rows);
+      std::printf("stock output A splits=%u\n", plan.configuration().splits);
       const auto size = plan.scratchSize();
       const ops::LinearScratch scratch{zeros(backend,size.input,"input"), zeros(backend,size.sums,"sums"),
                                        zeros(backend,size.partials,"partials"), zeros(backend,size.counters,"counts")};
@@ -211,6 +213,7 @@ void served(MetalBackend &backend, const model::GgufFile &file) {
       for (uint32_t g = 0; g < G; ++g) {
         ops::RowCopy::add(graph, heads, {0,G*K,g*K}, x, {0,K,0}, rows, K);
         linear.addProjection(graph, x, groups[g], y, rows, scratch);
+        if (g == 0) std::printf("stock output A pipeline=%s\n", graph.dispatches().back().pipelineName.c_str());
         ops::RowCopy::add(graph, y, {0,N,0}, joined[arm], {0,G*N,g*N}, rows, N);
       }
     }
@@ -232,22 +235,29 @@ void served(MetalBackend &backend, const model::GgufFile &file) {
       if (ran != bool(arm)) throw std::runtime_error(std::string("unexpected dispatch: ") + kernel);
     }
   }
-  const auto exact = [](const MetalBuffer (&out)[2], uint32_t width) {
+  bool equal = true;
+  const auto exact = [&](const MetalBuffer (&out)[2], uint32_t width) {
     const auto *a = static_cast<const uint16_t *>(out[0].contents());
     const auto *b = static_cast<const uint16_t *>(out[1].contents());
     bool nonzero = false;
+    uint32_t differences = 0;
     for (uint32_t i = 0; i < width; ++i) {
       if ((a[i] & 0x7f80) == 0x7f80 || a[i] != b[i]) {
-        std::fprintf(stderr, "served width=%u index=%u stock=%04x single=%04x\n", width, i, a[i], b[i]);
-        throw std::runtime_error("nonfinite or unequal live row");
+        if (!differences++) std::fprintf(stderr, "served width=%u index=%u stock=%04x single=%04x\n", width, i, a[i], b[i]);
       }
       nonzero |= (a[i] & 0x7fff) != 0;
     }
     if (!nonzero) throw std::runtime_error("empty served output");
+    if (differences) {
+      std::fprintf(stderr, "served width=%u unequal or nonfinite=%u\n", width, differences);
+      equal = false;
+      return;
+    }
     std::printf("exact finite served row values=%u\n", width);
   };
   exact(joined, G*N);
   exact(result, H);
+  if (!equal) throw std::runtime_error("nonfinite or unequal live row");
   checkLayout();
 }
 } // namespace
