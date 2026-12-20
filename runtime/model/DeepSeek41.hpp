@@ -302,6 +302,9 @@ class WeightFile;
 // projections and MoE plans follow its rows). DSpark's commit reads the
 // target's captured rows so.
 [[nodiscard]] constexpr uint32_t deepSeek41LaneStride(const ops::StepRows &step) noexcept { return step.laneCap; }
+[[nodiscard]] constexpr uint32_t deepSeek41DecodeRows(const ops::StepRows &step) noexcept {
+  return step.lanes * deepSeek41LaneStride(step);
+}
 // The Engram rows a step stages and the read-ahead may have queued
 // (SparseRowStoreOptions::stageRows and prefetchRows).
 [[nodiscard]] SparseRowStoreOptions streamedTableRows(const DeepSeek41Layout &layout);

@@ -4,6 +4,7 @@
 #include "tests/engine/MoeFixture.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/MoE.h"
+#include "model/DeepSeek41.hpp"
 #include "model/GgufFile.hpp"
 #include "ops/DeepSeek41Single.hpp"
 #include "ops/ExecutionPlans.hpp"
@@ -139,7 +140,7 @@ void attention(MetalBackend &backend, const model::GgufFile &file) {
       }
     }
     if (splits == selected.splits) {
-      if (!ops::addSingleOutputA(graphs[1], plans.linear(), weights, input, out[1]))
+      if (!ops::addSingleOutputA(graphs[1], plans.linear(), weights, input, out[1], 1))
         throw std::runtime_error("device plan did not take grouped output A");
     } else {
       graphs[1].add("ds1214_single_output_a", std::move(buffers), splits, {G*N/32,1,1}, {256,1,1});
@@ -147,19 +148,133 @@ void attention(MetalBackend &backend, const model::GgufFile &file) {
     compare(backend, "output_a_s" + std::to_string(splits), graphs, out, G * N);
   }
 }
+
+constexpr ops::StepRows servedStep{1, 1, ops::verifyLaneCap(1, 1)};
+static_assert(model::deepSeek41LaneStride(servedStep) == 8);
+
+void checkLayout() {
+  if (model::deepSeek41DecodeRows(servedStep) != 1 || model::deepSeek41DecodeRows({1, 3, 8}) != 3 ||
+      model::deepSeek41DecodeRows({2, 3, 8}) != 16)
+    throw std::runtime_error("decode projections still process dead rows or changed the batched stride");
+}
+
+void served(MetalBackend &backend, const model::GgufFile &file) {
+  constexpr uint32_t G = 8, K = 4096, N = 1024, H = 5120, I = 2304, E = 6, cap = servedStep.laneCap;
+  const ops::ExecutionPlans plans(backend.capabilities(), ops::Int8Activations::On);
+  const auto &linear = plans.linear();
+  const auto poison = [&](uint32_t width) {
+    auto input = bfloatBuffer(backend, activations(cap * width), "served rows");
+    auto *data = static_cast<uint16_t *>(input.contents());
+    std::fill(data + width, data + cap * width, uint16_t{0x7fc1});
+    return input;
+  };
+  const auto heads = poison(G * K), hidden = poison(H);
+  std::vector<ops::Projection> groups;
+  for (uint32_t g = 0; g < G; ++g) {
+    auto w = planes(backend, file, "blk.10.attn_output_a.weight", Q5K, N, K, g * N);
+    groups.emplace_back(N, K, ops::BlockWeights{{w}});
+  }
+  // Keep six experts resident, all selected, without allocating a full model.
+  const ops::MoeShape shape{.hiddenSize=H, .experts=E, .expertsPerToken=E, .expertIntermediateSize=I,
+                            .router=ops::MoeRouter::SqrtSoftplusNormalized, .routeScale=1.5f,
+                            .swigluLimit=10.0f, .sharedGate=false};
+  const auto expert = [&](std::string name, uint32_t n, uint32_t k) {
+    name = "blk.10.ffn_" + name;
+    return ops::BlockExpertProjection{planes(backend, file, name + "_exps.weight", IQ2XXS, E*n, k),
+                                      planes(backend, file, name + "_shexp.weight", Q5K, n, k)};
+  };
+  ops::BlockMoeWeights w;
+  w.router = floatSegment(backend, activations(E*H), E, H);
+  w.selectionBias = zeros(backend, E*sizeof(float), "bias");
+  w.gate = expert("gate", I, H);
+  w.up = expert("up", I, H);
+  w.down = expert("down", H, I);
+  std::array<float, 3*E> scales;
+  scales.fill(1.0f);
+  w.expertScales = upload(backend, scales.data(), sizeof scales, "scales");
+  w.slotTable = model::residentExpertSlots(backend, E);
+  w.slots = E;
+  w.chunks = ops::residentExpertChunks(w);
+  const SplashLaneRows lane{0, 1};
+  auto layout = upload(backend, &lane, sizeof lane, "one live row");
+  MetalBuffer joined[2], result[2];
+  for (int arm = 0; arm < 2; ++arm) {
+    const uint32_t rows = arm ? model::deepSeek41DecodeRows(servedStep) : cap;
+    CommandGraph graph;
+    joined[arm] = zeros(backend, cap*G*N*2, "joined");
+    if (!ops::addSingleOutputA(graph, linear, groups, heads, joined[arm], rows)) {
+      const auto plan = linear.plan(groups.front(), rows);
+      const auto size = plan.scratchSize();
+      const ops::LinearScratch scratch{zeros(backend,size.input,"input"), zeros(backend,size.sums,"sums"),
+                                       zeros(backend,size.partials,"partials"), zeros(backend,size.counters,"counts")};
+      auto x = zeros(backend, plan.storageRows()*K*2, "x"), y = zeros(backend, plan.storageRows()*N*2, "y");
+      for (uint32_t g = 0; g < G; ++g) {
+        ops::RowCopy::add(graph, heads, {0,G*K,g*K}, x, {0,K,0}, rows, K);
+        linear.addProjection(graph, x, groups[g], y, rows, scratch);
+        ops::RowCopy::add(graph, y, {0,N,0}, joined[arm], {0,G*N,g*N}, rows, N);
+      }
+    }
+    const auto plan = plans.moe(shape, w.router.formatId, rows, ops::StepKind::Decode);
+    Buffers b;
+    allocate(backend, b, plan);
+    b.moe.input = hidden;
+    b.moe.residual = zeros(backend, cap*H*2, "residual");
+    result[arm] = b.moe.output = zeros(backend, cap*H*2, "result");
+    b.moe.lanes = servedStep.lanes;
+    b.moe.laneRows = layout;
+    ops::MoE::addRouting(graph, b.moe, w, plan);
+    ops::MoE::addRouted(graph, b.moe, w, plan);
+    const auto timing = backend.submitCommandAsync(graph.command()).wait();
+    std::printf("served rows=%u gpu_us=%.1f\n", rows, timing.gpuSeconds * 1e6);
+    for (const auto *kernel : {"ds1214_single_output_a", "ds1214_single_gate_up", "ds1214_single_down"}) {
+      const bool ran = std::ranges::any_of(graph.dispatches(), [&](const auto &d) { return d.pipelineName == kernel; });
+      std::printf("served cap=%u rows=%u %s=%d\n", cap, rows, kernel, ran);
+      if (ran != bool(arm)) throw std::runtime_error(std::string("unexpected dispatch: ") + kernel);
+    }
+  }
+  const auto exact = [](const MetalBuffer (&out)[2], uint32_t width) {
+    const auto *a = static_cast<const uint16_t *>(out[0].contents());
+    const auto *b = static_cast<const uint16_t *>(out[1].contents());
+    bool nonzero = false;
+    for (uint32_t i = 0; i < width; ++i) {
+      if ((a[i] & 0x7f80) == 0x7f80 || a[i] != b[i]) {
+        std::fprintf(stderr, "served width=%u index=%u stock=%04x single=%04x\n", width, i, a[i], b[i]);
+        throw std::runtime_error("nonfinite or unequal live row");
+      }
+      nonzero |= (a[i] & 0x7fff) != 0;
+    }
+    if (!nonzero) throw std::runtime_error("empty served output");
+    std::printf("exact finite served row values=%u\n", width);
+  };
+  exact(joined, G*N);
+  exact(result, H);
+  checkLayout();
+}
 } // namespace
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc != 9) {
-      std::fprintf(stderr, "usage: ds1214-single splash.metallib PART1 ... PART7\n");
+    const bool test = argc == 10 && std::string_view(argv[1]) == "--served";
+    const bool layout = argc == 2 && std::string_view(argv[1]) == "--served-plan";
+    if (!layout && !test && argc != 9) {
+      std::fprintf(stderr, "usage: ds1214-single [--served] splash.metallib PART1 ... PART7 | --served-plan\n");
       return 2;
     }
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     try {
-      splash::metal::MetalBackend backend(argv[1]);
-      const std::vector<std::filesystem::path> paths(argv + 2, argv + argc);
+      if (layout) {
+        checkLayout();
+        std::puts("served layout: one live row, stride eight; batched stride preserved");
+        return 0;
+      }
+      splash::metal::MetalBackend backend(argv[1 + test]);
+      const std::vector<std::filesystem::path> paths(argv + 2 + test, argv + argc);
       const splash::model::OpenGguf source(paths);
+      if (test) {
+        served(backend, source.file());
+        source.checkUnchanged();
+        return 0;
+      }
       attention(backend, source.file());
       experts(backend, source.file(), 0, gguf_reference::IQ1M, "iq1m");
       experts(backend, source.file(), 39, gguf_reference::IQ2XS, "iq2xs");

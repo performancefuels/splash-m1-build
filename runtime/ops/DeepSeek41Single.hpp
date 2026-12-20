@@ -16,8 +16,8 @@ inline bool singleRowTrial(std::string_view pass) {
 // One live token. All eight groups must have the same plain Q5_K shape,
 // so the first group's linear plan determines every group's K partition.
 inline bool addSingleOutputA(metal::CommandGraph &graph, const Linear &linear, const std::vector<Projection> &groups,
-                             const metal::MetalBuffer &input, const metal::MetalBuffer &output) {
-  if (!singleRowTrial("groups") || groups.size() != 8) return false;
+                             const metal::MetalBuffer &input, const metal::MetalBuffer &output, uint32_t rows) {
+  if (rows != 1 || !singleRowTrial("groups") || groups.size() != 8) return false;
   for (const auto &p : groups) {
     if (p.inputSize != 4096 || p.outputSize != 1024 || p.rotation || p.planeInputs() ||
         p.destination != FloatOutput::BFloat16 || p.blocks().segments.size() != 1) return false;

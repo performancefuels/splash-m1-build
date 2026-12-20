@@ -505,7 +505,7 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
     }
     ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
                              {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F}, n);
-    if (!(decode && n == 1 && ops::addSingleOutputA(graph, operators_.linear(), layer.outputA, s.rotatedBack, s.joined))) {
+    if (!(decode && ops::addSingleOutputA(graph, operators_.linear(), layer.outputA, s.rotatedBack, s.joined, n))) {
       for (uint32_t group = 0; group < d_.outputGroups; ++group) {
         ops::RowCopy::add(graph, s.rotatedBack, {0, width, group * groupWidth}, s.groupInput, {0, groupWidth, 0}, n,
                           groupWidth);
@@ -742,7 +742,7 @@ void DeepSeek41Target::addVerifyInput(metal::CommandGraph &graph, const QwenVeri
   const ops::StepRows &step = input.step;
   ops::requireStepRows(step);
   const Scratch &s = *verify_;
-  const uint32_t lanes = step.lanes, stride = deepSeek41LaneStride(step), rows = lanes * stride;
+  const uint32_t lanes = step.lanes, stride = deepSeek41LaneStride(step), rows = deepSeek41DecodeRows(step);
   // The step's rows in the target's layout, their positions, each lane's row
   // count and its groups' positions.
   std::array<uint32_t, kLanes> committed{};
@@ -793,7 +793,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
     throw std::invalid_argument("invalid DeepSeek-V4.1 decode step");
   const std::span<const SplashKvLayer> kvLayers = kv.layers();
   const Scratch &s = *verify_;
-  const uint32_t lanes = step.lanes, stride = deepSeek41LaneStride(step), rows = lanes * stride;
+  const uint32_t lanes = step.lanes, stride = deepSeek41LaneStride(step), rows = deepSeek41DecodeRows(step);
   const uint32_t engramLayers = static_cast<uint32_t>(std::popcount(d_.engramLayers));
   std::vector<Rows> sequences;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
