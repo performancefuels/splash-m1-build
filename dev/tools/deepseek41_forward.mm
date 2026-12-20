@@ -49,6 +49,8 @@
 #include "model/DeepSeek41.hpp"
 #include "model/EngramHash.hpp"
 #include "model/ExpertStore.hpp"
+#include "ops/DeepSeek41Single.hpp"
+#include <fstream>
 #include "tests/engine/MoeStep.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufTarget.hpp"
@@ -467,12 +469,14 @@ public:
                               parts, out, heads, keyStride, 1.0f / std::sqrt(float(latent)), R);
     ops::LatentRotation::add(second, out, true, layer.queryNorm.buffer, freqs, positions_, rotatedBack,
                              {heads, latent, pairs, true, round(ops::LatentRounding::Fp8), false, 0.0f}, R);
-    for (uint32_t g = 0; g < d_.outputGroups; ++g) {
-      ops::RowCopy::add(second, rotatedBack, {0, layout_.attentionWidth, g * groupWidth}, groupInput,
-                        {0, groupWidth, 0}, R, groupWidth);
-      project(second, groupInput, layer.outputA[g], groupOutput, R);
-      ops::RowCopy::add(second, groupOutput, {0, d_.outputRank, 0}, joined,
-                        {0, d_.outputGroups * d_.outputRank, g * d_.outputRank}, R, d_.outputRank);
+    if (!(decode_ && R == 1 && ops::addSingleOutputA(second, operators_.linear(), layer.outputA, rotatedBack, joined))) {
+      for (uint32_t g = 0; g < d_.outputGroups; ++g) {
+        ops::RowCopy::add(second, rotatedBack, {0, layout_.attentionWidth, g * groupWidth}, groupInput,
+                          {0, groupWidth, 0}, R, groupWidth);
+        project(second, groupInput, layer.outputA[g], groupOutput, R);
+        ops::RowCopy::add(second, groupOutput, {0, d_.outputRank, 0}, joined,
+                          {0, d_.outputGroups * d_.outputRank, g * d_.outputRank}, R, d_.outputRank);
+      }
     }
     project(second, joined, layer.outputB, branch, R);
     ops::ManifoldHyperConnection::addPost(second, streams_, branch, mixes, mhc_, R);
@@ -1132,6 +1136,82 @@ int main(int argc, const char *argv[]) {
         const auto [peak, l2] = compare(logits.data(), want.values<float>(), size_t(rows) * vocabulary);
         std::printf("logits: max %.2e L2 %.2e, argmax agrees on %u of %u rows\n", peak, l2, agree, rows);
       }
+      // The prompt read as text: each row's negative log-likelihood (nats) of the token that follows it, which
+      // two packs of one model answer for the same text (their mean, and the rows whose argmax is that token).
+      // DEEPSEEK41_NLL=<file> takes one row's a line, for a paired comparison. DEEPSEEK41_TOPK=<file> takes each
+      // row's kTopTokens most likely next tokens, a row a line of "id:log-probability", the likeliest first (the
+      // lower id first among equal logits); with DEEPSEEK41_TOPK_REF=<file>, such a file another pack wrote for the
+      // same prompt, a line goes on after " |" with this pack's log-probabilities of that line's ids, in its order:
+      // the two packs' top-1 agreement, and their KL divergence over the other's top tokens and the rest.
+      if (rows > 1) {
+        std::vector<double> each, normalizers;
+        each.reserve(rows - 1);
+        normalizers.reserve(rows - 1);
+        uint32_t right = 0;
+        for (uint32_t r = 0; r + 1 < rows; ++r) {
+          const float *row = logits.data() + size_t(r) * vocabulary;
+          const float *peak = std::max_element(row, row + vocabulary);
+          double total = 0.0;
+          for (uint32_t v = 0; v < vocabulary; ++v) total += std::exp(double(row[v]) - double(*peak));
+          // The log of the row's partition: a token's log-probability is its logit less it.
+          normalizers.push_back(double(*peak) + std::log(total));
+          each.push_back(std::log(total) - (double(row[prompt[r + 1]]) - double(*peak)));
+          right += uint32_t(peak - row) == prompt[r + 1];
+        }
+        double sum = 0.0;
+        for (const double nll : each) sum += nll;
+        const double mean = sum / double(each.size());
+        std::printf("prompt as text: mean NLL %.5f nats over %zu next tokens (perplexity %.3f), argmax right on %u\n",
+                    mean, each.size(), std::exp(mean), right);
+        if (const char *path = std::getenv("DEEPSEEK41_NLL")) {
+          std::ofstream out(path);
+          out.precision(9);
+          for (const double nll : each) out << nll << '\n';
+        }
+        if (const char *path = std::getenv("DEEPSEEK41_TOPK")) {
+          constexpr uint32_t kTopTokens = 32;
+          std::vector<std::vector<uint32_t>> referenceIds;
+          if (const char *reference = std::getenv("DEEPSEEK41_TOPK_REF")) {
+            std::ifstream in(reference);
+            if (!in) throw std::runtime_error(std::string("cannot read DEEPSEEK41_TOPK_REF ") + reference);
+            for (std::string line; std::getline(in, line);) {
+              std::vector<uint32_t> &ids = referenceIds.emplace_back();
+              std::istringstream pairs(line.substr(0, line.find('|')));
+              for (std::string pair; pairs >> pair;) {
+                const uint64_t id = std::stoull(pair.substr(0, pair.find(':')));
+                if (id >= vocabulary)
+                  throw std::runtime_error("DEEPSEEK41_TOPK_REF names token " + std::to_string(id) +
+                                           ", past the vocabulary");
+                ids.push_back(uint32_t(id));
+              }
+            }
+            if (referenceIds.size() != rows - 1)
+              throw std::runtime_error("DEEPSEEK41_TOPK_REF holds " + std::to_string(referenceIds.size()) +
+                                       " rows, not the prompt's " + std::to_string(rows - 1));
+          }
+          std::ofstream out(path);
+          out.precision(9);
+          std::vector<uint32_t> top(vocabulary);
+          for (uint32_t r = 0; r + 1 < rows; ++r) {
+            const float *row = logits.data() + size_t(r) * vocabulary;
+            for (uint32_t i = 0; i < vocabulary; ++i) top[i] = i;
+            std::partial_sort(top.begin(), top.begin() + kTopTokens, top.end(), [&](uint32_t a, uint32_t b) {
+              return row[a] > row[b] || (row[a] == row[b] && a < b);
+            });
+            for (uint32_t k = 0; k < kTopTokens; ++k)
+              out << (k ? " " : "") << top[k] << ':' << double(row[top[k]]) - normalizers[r];
+            if (!referenceIds.empty()) {
+              out << " |";
+              for (const uint32_t id : referenceIds[r]) out << ' ' << double(row[id]) - normalizers[r];
+            }
+            out << '\n';
+          }
+          out.flush();
+          if (!out) throw std::runtime_error(std::string("cannot write DEEPSEEK41_TOPK ") + path);
+          std::printf("top-%u log-probabilities of %u rows written to %s%s\n", kTopTokens, rows - 1, path,
+                      referenceIds.empty() ? "" : ", with this pack's at the reference's tokens");
+        }
+      }
       // The last row's most likely next tokens.
       std::vector<uint32_t> order(vocabulary);
       for (uint32_t i = 0; i < vocabulary; ++i) order[i] = i;
@@ -1267,6 +1347,13 @@ int main(int argc, const char *argv[]) {
       static_cast<void>(forward.takeTiming());
       const char *profiling = std::getenv("DEEPSEEK41_PROFILE");
       const uint32_t profiledStep = profiling && std::string_view(profiling) == "1" ? 10 : 0;
+      // NLL and top-k describe the prompt, not the decode path under test.
+      const char *decodePath = std::getenv("DEEPSEEK41_DECODE_LOGITS");
+      std::ofstream decodeLogits;
+      if (decodePath) {
+        decodeLogits.exceptions(std::ios::badbit | std::ios::failbit);
+        decodeLogits.open(decodePath, std::ios::binary);
+      }
       // Each decode step's routed experts per layer.
       std::vector<std::vector<std::vector<uint32_t>>> decodeRoutes;
       for (uint32_t step = 1; step < generate; ++step) {
@@ -1312,9 +1399,12 @@ int main(int argc, const char *argv[]) {
           gpu.push_back(timing.gpuSeconds);
           submitted.push_back(timing.wallSeconds);
         }
+        if (decodePath)
+          decodeLogits.write(reinterpret_cast<const char *>(next.data()), next.size() * sizeof(float));
         std::printf(" %u", token);
         std::fflush(stdout);
       }
+      if (decodePath) decodeLogits.close();
       if (generate) {
         std::printf("\n");
         printUse("decode", expertUse(), afterPrompt);

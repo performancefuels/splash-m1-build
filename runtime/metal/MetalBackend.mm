@@ -1,6 +1,7 @@
 #import "MetalBackend.hpp"
 #include "AwakeClock.hpp"
 #include "CommandWatchdog.hpp"
+#include "GgufRepackPipelines.hpp"
 #include "Residency.hpp"
 #include "StderrLine.hpp"
 #include "metal/abi/BlockIndexer.h"
@@ -8,6 +9,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/HyperConnection.h"
 #include "metal/abi/MoE.h"
+#include "metal/abi/QuantFormat.h"
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
 #include "BackendInstrumentation.hpp"
 #endif
@@ -25,6 +27,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -391,6 +394,16 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
 id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> source,
                                            std::string_view name, std::span<const uint32_t> constants,
                                            [[maybe_unused]] bool stagedExpertTiles, bool apple7Or8) {
+    if (name == kExpertBlockLoad) {
+        static constexpr char shader[] =
+#include "ds1214_load.inc"
+        ;
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        options.languageVersion = MTLLanguageVersion4_0;
+        NSError *compileError = nil;
+        source = [device newLibraryWithSource:@(shader) options:options error:&compileError];
+        if (!source) throw MetalBackendError("unable to compile ds1214_load: " + errorDescription(compileError));
+    }
     NSString *key = checkedNSString(name, "pipeline name");
     id<MTLFunction> function = nil;
     if (apple7Or8) {
@@ -457,6 +470,7 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
             "unable to create Metal pipeline " + std::string(name) +
             ": " + errorDescription(error));
     }
+    if (name == kExpertBlockLoad) logLine("Expert loader: ", name, " (runtime Metal 4.0)");
     return result;
 }
 
@@ -1589,6 +1603,7 @@ struct MetalBackend::Impl {
     // Allocations hold it weakly: they may outlive the backend.
     std::shared_ptr<Residency> residency;
     __strong id<MTLLibrary> library = nil;
+    __strong id<MTLLibrary> singleLibrary = nil;
     // Looked up for every dispatch when its command is prepared, which the
     // GPU may be waiting for; a hit allocates nothing. Used only by the
     // submitting thread.
@@ -1691,6 +1706,19 @@ struct MetalBackend::Impl {
     // (kPipelinesCreatedAtOnce), and caches each one created; then throws the
     // first failure.
     void createPipelines(std::span<const PipelineKeyView> keys) {
+        // Compile once per backend, before the workers specialize individual formats.
+        if (!singleLibrary && std::any_of(keys.begin(), keys.end(), [](const PipelineKeyView &key) {
+                return key.name.starts_with("ds1214_single_");
+            })) {
+            static constexpr char shader[] =
+#include "ds1214_single.inc"
+            ;
+            MTLCompileOptions *options = [MTLCompileOptions new];
+            options.languageVersion = MTLLanguageVersion4_0;
+            NSError *error = nil;
+            singleLibrary = [device newLibraryWithSource:@(shader) options:options error:&error];
+            if (!singleLibrary) throw MetalBackendError("unable to compile ds1214_single: " + errorDescription(error));
+        }
         struct Creation {
             __strong id<MTLComputePipelineState> pipeline = nil;
             double milliseconds = 0;
@@ -1712,7 +1740,8 @@ struct MetalBackend::Impl {
                 @autoreleasepool {
                     const auto started = AwakeClock::now();
                     try {
-                        created[index].pipeline = createPipeline(device, library, requested[index].name,
+                        id<MTLLibrary> source = requested[index].name.starts_with("ds1214_single_") ? singleLibrary : library;
+                        created[index].pipeline = createPipeline(device, source, requested[index].name,
                                                                  requested[index].constants, staged, capabilities.isApple7Or8());
                     } catch (...) {
                         created[index].failure = std::current_exception();
@@ -1727,6 +1756,9 @@ struct MetalBackend::Impl {
             pipelines.emplace(PipelineKey{std::string(key.name), {key.constants.begin(), key.constants.end()}},
                               creations[index].pipeline);
             noteCreated(key.name, key.constants, creations[index].milliseconds);
+            if (key.name.starts_with("ds1214_single_"))
+                std::fprintf(stderr, "Single row: %.*s format=%u\n", int(key.name.size()), key.name.data(),
+                             key.constants.empty() ? GGUF_FMT_Q5K : key.constants.front());
         }
         sampleDeviceMemory();
         for (const Creation &creation : creations)

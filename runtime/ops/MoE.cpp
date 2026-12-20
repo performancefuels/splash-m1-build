@@ -7,12 +7,14 @@
 #include "metal/abi/QuantFormat.h"
 #include "metal/abi/TrellisMoe.h"
 #include "ops/BufferExtent.hpp"
+#include "ops/DeepSeek41Single.hpp"
 #include "ops/LaneBindings.hpp"
 #include "ops/Trellis.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -241,24 +243,40 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
     graph.addresses(weights.chunks.planes());
     return;
   }
+  // One live token, with the existing indirect grids and one K partition.
+  const bool single = buffers.lanes && plan.rows() == 1 && mma && plan.tileRows() == 8 && !direct &&
+                      !plan.narrow() && !mixed && slices.empty() && activation.empty() && shape.sharedSlices == 1 &&
+                      hidden == 5120 && intermediate == 2304 && group.gate_up_columns == 72 && group.down_columns == 80 &&
+                      gateUpPartitions == 1 && downPartitions == 1 && singleRowTrial("experts");
+  const auto eligible = [single](const BlockExpertProjection &p) {
+    return single && p.shared.formatId == GGUF_FMT_Q5K && p.routed.formatId == GGUF_FMT_IQ2XXS;
+  };
+  const bool singleGate = eligible(gate), singleDown = eligible(down);
   metal::BufferList gateUpBuffers{
       (direct || plan.narrow()) ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
       direct ? scratch.groupedRoutes : gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
       up.shared.plane0, up.shared.plane1Slot(), up.shared.meta, scratch.expertIntermediate, slots, weights.expertScales};
   // Only staged kernels bind grouped routes in a separate slot.
   if (!mma) gateUpBuffers.push_back(scratch.groupedRoutes);
-  graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation +
-                (direct ? "_routed8" : ""),
-            std::move(gateUpBuffers), gateUpParams, {group.gate_up_columns, tiles, 1}, gateUpGrid,
-            {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
-  graph.specialize(gateUpFormats);
+  if (singleGate) {
+    graph.add("ds1214_single_gate_up", std::move(gateUpBuffers), gateUpParams,
+              {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS, 1, 1});
+    graph.specialize(std::array{gate.routed.formatId});
+  } else {
+    graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation +
+                  (direct ? "_routed8" : ""),
+              std::move(gateUpBuffers), gateUpParams, {group.gate_up_columns, tiles, 1}, gateUpGrid,
+              {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
+    graph.specialize(gateUpFormats);
+  }
   graph.addresses(weights.chunks.planes());
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
-  graph.add(kernel(downPartitions) + "_down" + slices,
+  graph.add(singleDown ? "ds1214_single_down" : kernel(downPartitions) + "_down" + slices,
             {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
              down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, slots, weights.expertScales},
             downParams, {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS * downPartitions, 1, 1});
-  graph.specialize(downFormats);
+  if (singleDown) graph.specialize(std::array{down.routed.formatId});
+  else graph.specialize(downFormats);
   graph.addresses(weights.chunks.planes());
 }
 
@@ -813,7 +831,14 @@ void MoE::addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &st
   MoeExpertLoadParams load = params;
   load.floor_slots = chunks.floorSlots();
   load.chunk_slots = chunks.chunkSlots();
-  graph.add(trellis ? "moe_trellis_load" : metal::expertLoadPipeline(gpu), {staging, slots, sources}, load,
+  static const bool blockLoad = [] {
+    const char *value = std::getenv("SPLASH_DS1214_BLOCK_LOAD");
+    return value && std::strcmp(value, "1") == 0;
+  }();
+  const char *kernel = trellis ? "moe_trellis_load" :
+                       blockLoad && metal::canLoadExpertBlocks(gpu, load) ? metal::kExpertBlockLoad :
+                                                                            metal::expertLoadPipeline(gpu);
+  graph.add(kernel, {staging, slots, sources}, load,
             {expertLoadGroups(params), jobs, 3}, grid,
             {MOE_EXPERT_LOAD_THREADS, 1, 1});
   graph.addresses(chunks.planes(), true);

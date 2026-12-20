@@ -4,6 +4,7 @@
 #include "metal/abi/LatentIndex.h"
 #include "model/EngramHash.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "ops/DeepSeek41Single.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/Engram.hpp"
 #include "ops/LatentAttention.hpp"
@@ -504,11 +505,13 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
     }
     ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
                              {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F}, n);
-    for (uint32_t group = 0; group < d_.outputGroups; ++group) {
-      ops::RowCopy::add(graph, s.rotatedBack, {0, width, group * groupWidth}, s.groupInput, {0, groupWidth, 0}, n,
-                        groupWidth);
-      project(graph, s.groupInput, layer.outputA[group], s.groupOutput, n, linear);
-      ops::RowCopy::add(graph, s.groupOutput, {0, rank, 0}, s.joined, {0, joinedWidth, group * rank}, n, rank);
+    if (!(decode && n == 1 && ops::addSingleOutputA(graph, operators_.linear(), layer.outputA, s.rotatedBack, s.joined))) {
+      for (uint32_t group = 0; group < d_.outputGroups; ++group) {
+        ops::RowCopy::add(graph, s.rotatedBack, {0, width, group * groupWidth}, s.groupInput, {0, groupWidth, 0}, n,
+                          groupWidth);
+        project(graph, s.groupInput, layer.outputA[group], s.groupOutput, n, linear);
+        ops::RowCopy::add(graph, s.groupOutput, {0, rank, 0}, s.joined, {0, joinedWidth, group * rank}, n, rank);
+      }
     }
     project(graph, s.joined, layer.outputB, decode ? s.branch : fromRow(s.branch, begin, hidden, 2), n, linear);
     // A prefill's indexer layer waits for the host after each

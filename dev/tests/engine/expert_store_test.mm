@@ -39,6 +39,7 @@
 #include "TestMethodReplacement.hpp"
 #include "TestStderr.hpp"
 #include "metal/CommandGraph.hpp"
+#include "metal/GgufRepackPipelines.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufImageLayout.hpp"
@@ -2139,6 +2140,38 @@ int integerExpertsReadOnce(MetalBackend &backend, const std::filesystem::path &d
   return ok ? 0 : 1;
 }
 
+// One indirect load covers gate, up and down. A single incompatible
+// projection must keep the entire job on the general loader.
+void checkBlockLoadLayouts() {
+  using splash::GpuClass;
+  using splash::metal::canLoadExpertBlocks;
+  MoeExpertLoadParams load{};
+  load.source_planes = 1;
+  load.projections[0] = {IQ1M, 2304, 5120, 20 * 56, {}, 0, {}};
+  load.projections[1] = {IQ2XXS, 2304, 5120, 20 * 66, {}, 0, {}};
+  load.projections[2] = {IQ2XS, 5120, 2304, 9 * 74, {}, 0, {}};
+  require(canLoadExpertBlocks(GpuClass::Apple7, load), "mixed native blocks not supported");
+  require(!canLoadExpertBlocks(GpuClass::Apple9, load), "Apple7 trial selected on another GPU");
+  load.source_planes = 3;
+  require(!canLoadExpertBlocks(GpuClass::Apple7, load), "multi-plane source indexing would be wrong");
+  load.source_planes = 1;
+  for (auto &projection : load.projections) {
+    const auto native = projection;
+    projection.stored_bytes[0] = 32;
+    require(!canLoadExpertBlocks(GpuClass::Apple7, load), "stored plane treated as native");
+    projection = native;
+    projection.format = IQ2S;
+    require(!canLoadExpertBlocks(GpuClass::Apple7, load), "unsupported format treated as IQ2_XXS");
+    projection = native;
+    projection.columns += 32;
+    require(!canLoadExpertBlocks(GpuClass::Apple7, load), "partial block would be dropped");
+    projection = native;
+    --projection.row_bytes;
+    require(!canLoadExpertBlocks(GpuClass::Apple7, load), "misaligned row stride");
+    projection = native;
+  }
+}
+
 // Replay the pack's layout changes at the floor. Keep one set of reference
 // planes per format, not one per layer. The final singleton has the widest
 // gate, up and down together; exercise its real row strides separately.
@@ -2546,6 +2579,7 @@ int main(int argc, const char *argv[]) {
       // The stores below a block's experts, which only a store that loads in passes (DeepSeek-V4.1's router) has.
       const MoeShape passes = loadsInPasses(kShapes[1]);
       if (slotBudget) {
+        checkBlockLoadLayouts();
         streamedDeepSeek1214(backend, directory.path());
         return streamedNineBlockShrinkBelowExperts(backend, passes, directory.path()) ||
                nonPassStoresKeepABlock(backend, kShapes[1], directory.path());
