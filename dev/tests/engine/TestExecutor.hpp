@@ -255,6 +255,10 @@ public:
       --deniedBegins;
       return {{}, StateFailure::MemoryPressure, metal::AllocationFailure::EngineBudget};
     }
+    if (preparingBegins) {
+      --preparingBegins;
+      return {{}, StateFailure::ConcurrencyLimit};
+    }
     for (uint32_t lane = 0; lane < maximumLanes; ++lane) {
       const bool used = std::any_of(
           requests.begin(), requests.end(), [lane](const auto &entry) {
@@ -959,6 +963,9 @@ public:
   std::vector<uint8_t> lastImagePixels;
   // Begins the budget refuses, and resumes the host refuses.
   uint32_t deniedBegins = 0;
+  // Begins that report no lane though one is free: the model still prepares
+  // the request (ResidentDecoder's images).
+  uint32_t preparingBegins = 0;
   uint32_t suspensions = 0;
   // The request of each suspension, in order.
   std::vector<uint64_t> suspendedIds;

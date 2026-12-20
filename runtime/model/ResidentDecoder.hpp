@@ -1,5 +1,6 @@
 #pragma once
 
+#include "model/LanePreparation.hpp"
 #include "model/Model.hpp"
 #include "model/NemoChonk.hpp"
 #include "model/WeightMemory.hpp"
@@ -79,6 +80,7 @@ private:
   bool allocated_ = false;
   NemoChonk model_;
   std::vector<std::optional<uint64_t>> laneOwner_;
+  LanePreparation preparation_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
 };
 

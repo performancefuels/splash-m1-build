@@ -617,20 +617,35 @@ void ResidentDecoder::suspend(uint64_t id) {
 StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   auto &sequence = *sequences_.at(request.id);
   if (sequence.lane) throw std::logic_error("resident sequence already holds a lane");
-  const auto freeIt = std::ranges::find_if(laneOwner_, [](const auto &owner) { return !owner.has_value(); });
-  if (freeIt == laneOwner_.end()) return {.lane = {}, .failure = StateFailure::ConcurrencyLimit};
-  const uint32_t lane = static_cast<uint32_t>(freeIt - laneOwner_.begin());
+  const auto choice = preparation_.choose(request.id, laneOwner_);
+  if (!choice.lane) return {.lane = {}, .failure = StateFailure::ConcurrencyLimit};
+  const uint32_t lane = *choice.lane;
+  // Always keep predictor KV and prevReadout current when a predictor is
+  // loaded so cached prefixes can be restored regardless of decoding mode.
+  if (!choice.continues) model_.reset(model_.hasPredictor(), lane);
+  // One image an attempt. The engine's loop answers its status only between
+  // steps, and a step that outlasts kLoopStall ends the engine: every image
+  // of a request in one attempt did, from the third screenshot on. Until the
+  // lane holds them all the request has no lane, and the engine tries again
+  // in a step of its own (StateFailure::ConcurrencyLimit sets no wait limit).
+  // The attempt that grants the lane encodes none, so that no step holds both
+  // an image and the first prefill command.
+  const auto images = model_.prepareImage(request, lane);
+  if (!images.admission) {
+    preparation_.release(request.id);
+    return {.lane = {}, .failure = StateFailure::MemoryPressure, .allocationFailure = images.admission.failure};
+  }
+  if (images.encoded) {
+    preparation_.keep(request.id, lane);
+    return {.lane = {}, .failure = StateFailure::ConcurrencyLimit};
+  }
+  preparation_.release(request.id);
   sequence.prefill = static_cast<uint32_t>(request.prompt.size());
   sequence.limit = request.maxNewTokens;
   sequence.pendingToken.reset();
   sequence.draftCooldown = 0;
   sequence.lookup = LookupIndex();
   sequence.lookup.append(request.prompt);
-  // Always keep predictor KV and prevReadout current when a predictor is
-  // loaded so cached prefixes can be restored regardless of decoding mode.
-  model_.reset(model_.hasPredictor(), lane);
-  if (const auto images = model_.prepareImages(request, lane); !images)
-    return {.lane = {}, .failure = StateFailure::MemoryPressure, .allocationFailure = images.failure};
   for (const auto &image : request.images)
     if (image.end() > request.restoredTokens) ++telemetry_.imageEncodes;
   laneOwner_[lane] = request.id;

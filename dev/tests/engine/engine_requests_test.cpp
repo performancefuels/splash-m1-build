@@ -7,6 +7,7 @@
 #include "TestKvPool.hpp"
 #include "TestRegistry.hpp"
 #include "engine/Engine.hpp"
+#include "model/LanePreparation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3533,6 +3534,68 @@ void testPrefillCanCompleteTheRequest() {
   }
 }
 
+// A model that prepares a start over several attempts reports no lane until
+// it is ready (ResidentDecoder encodes one image an attempt, so that the loop
+// answers its status between two). The engine tries again in a step of its
+// own each time, wakes for it, plans no command meanwhile and sets the start
+// no wait limit: five images outlast the resource wait timeout.
+void testAStartPreparedOverSeveralAttemptsWaitsWithoutALimit() {
+  test::EngineHarness h({.pages = 8,
+                         .engine = {.resourceWaitTimeoutMilliseconds = 50},
+                         .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  Executor &executor = h.model;
+  Events &events = h.events;
+  engine::Engine &engine = h.engine;
+  executor.preparingBegins = 5;
+  engine.submit(request(1, std::vector<uint32_t>(40, 7)));
+  double now = 0;
+  for (uint32_t attempt = 1; attempt <= 5; ++attempt) {
+    static_cast<void>(tickAt(h, now));
+    require(executor.beginAttempts == attempt && executor.requests.empty() && executor.prefillRows == 0,
+            "a start still being prepared was not tried once a step, or ran a command");
+    require(events.failedCount == 0 && events.completedCount == 0, "a start still being prepared ended");
+    const std::optional<double> wakeup = engine.nextWakeupMilliseconds();
+    require(wakeup && *wakeup <= h.now() + kResourceRetryBackoffMilliseconds,
+            "the loop does not wake for the next attempt of a start being prepared");
+    // Each attempt takes the model longer than the wait limit.
+    now += 1000;
+  }
+  tickUntil(h, now, [&] { return events.completedCount == 1; }, "a prepared start did not complete");
+  require(executor.beginAttempts == 6 && events.failedCount == 0 && events.outputs[1] == std::vector<uint32_t>{42},
+          "a start prepared over several attempts did not run once it was ready");
+}
+
+// The lane a request's images are prepared on belongs to no request yet. The
+// request finds it again at each attempt, another request takes any other
+// free lane, and takes that one only once its request stopped coming back.
+void testALaneBeingPreparedIsKeptForItsRequest() {
+  using Owners = std::vector<std::optional<uint64_t>>;
+  using Choice = model::LanePreparation::Choice;
+  {
+    model::LanePreparation one;
+    const Owners free(1);
+    require(one.choose(1, free) == Choice{0, false}, "a first attempt did not take the free lane afresh");
+    one.keep(1, 0);
+    require(one.choose(1, free) == Choice{0, true}, "a request did not find the lane it prepares");
+    require(one.choose(2, free) == Choice{}, "another request took a lane being prepared");
+    require(one.choose(1, free) == Choice{0, true} && one.choose(2, free) == Choice{},
+            "a request that came back lost the lane it prepares");
+    require(one.choose(2, free) == Choice{0, false}, "a lane its request abandoned stayed taken");
+    require(one.choose(1, free) == Choice{0, false}, "an abandoned preparation was continued");
+    one.keep(2, 0);
+    one.release(1);
+    require(one.choose(2, free) == Choice{0, true}, "another request's release ended a preparation");
+    one.release(2);
+    require(one.choose(3, free) == Choice{0, false}, "a released lane stayed kept");
+  }
+  model::LanePreparation two;
+  two.keep(1, 0);
+  require(two.choose(2, Owners(2)) == Choice{1, false}, "a request waited though another lane was free");
+  require(two.choose(1, Owners{std::nullopt, 2}) == Choice{0, true}, "a request lost its lane to one beside it");
+  two.keep(1, 1);
+  require(two.choose(3, Owners{7, std::nullopt}) == Choice{}, "a request took the only free lane while it is prepared");
+}
+
 void testOutOfVocabularyOutputFailsLaneOnly() {
   test::EngineHarness h({.pages = 64, .engine = {.vocabularySize = 1000}});
   Executor &model = h.model;
@@ -3900,6 +3963,9 @@ std::span<const test::TestCase> requestsTests() {
       {"testStalledSuspensionFailsWithCapacity", testStalledSuspensionFailsWithCapacity},
       {"testTerminalAnchorWithoutKvIsNotCached", testTerminalAnchorWithoutKvIsNotCached},
       {"testPrefillCanCompleteTheRequest", testPrefillCanCompleteTheRequest},
+      {"testAStartPreparedOverSeveralAttemptsWaitsWithoutALimit",
+       testAStartPreparedOverSeveralAttemptsWaitsWithoutALimit},
+      {"testALaneBeingPreparedIsKeptForItsRequest", testALaneBeingPreparedIsKeptForItsRequest},
       {"testFirstTokenIsSentAtPrefill", testFirstTokenIsSentAtPrefill},
       {"testNormalStarvationUnderForegroundIsBounded", testNormalStarvationUnderForegroundIsBounded},
       {"testAProgressingRequestIsNotPromoted", testAProgressingRequestIsNotPromoted},

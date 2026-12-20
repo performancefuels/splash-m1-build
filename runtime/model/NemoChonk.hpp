@@ -55,6 +55,13 @@ struct NemoExpertStreaming final {
   metal::AllocationAdmission visionAdmission = {};
 };
 
+// One step of a request's image preparation (NemoChonk::prepareImage).
+struct NemoImageStep final {
+  metal::AllocationResult admission = {};
+  // The step encoded an image: the request may hold more to encode.
+  bool encoded = false;
+};
+
 struct NemoLaneSubmit final {
   uint32_t lane = 0;
   std::span<const uint32_t> tokens;
@@ -112,7 +119,11 @@ public:
   [[nodiscard]] uint32_t context() const noexcept;
   [[nodiscard]] uint32_t poolPages() const noexcept;
   void reset(bool predict = false, uint32_t lane = 0);
-  [[nodiscard]] metal::AllocationResult prepareImages(const ModelRequest &request, uint32_t lane = 0);
+  // Encodes the first image past the request's restored prefix that the lane
+  // does not hold yet, and waits for it: one image a call. A screenshot takes
+  // the encoder over ten seconds on an M2 Max, and the caller's loop answers
+  // its status only between two calls.
+  [[nodiscard]] NemoImageStep prepareImage(const ModelRequest &request, uint32_t lane = 0);
   void dropImages(uint32_t lane = 0);
   using DraftOptions = NemoDraftOptions;
   using LaneSubmit = NemoLaneSubmit;

@@ -1738,6 +1738,8 @@ struct NemoChonk::Impl final {
     uint32_t pendingContextStart = 0, pendingContextRows = 0;
     std::vector<ops::DeltaProductState> states;
     std::vector<ImageRow> images;
+    // The offset of each image whose rows `images` holds.
+    std::vector<uint32_t> encodedImages;
     MetalBuffer pages;
     MetalBuffer logits;
     std::unique_ptr<DFlashDraftRing> draftRing;
@@ -1747,7 +1749,7 @@ struct NemoChonk::Impl final {
 
   std::optional<WeightImages> visionWeights;
   metal::AllocationAdmission visionAdmission;
-  void encodeImages(const ModelRequest &request, uint32_t laneIndex);
+  void encodeImage(const ModelRequest &request, uint32_t laneIndex, std::optional<size_t> target);
   std::unique_ptr<ops::Pixtral> encoder;
   std::vector<Lane> lanes;
   std::vector<ops::SparseHistory> history;
@@ -1794,7 +1796,7 @@ struct NemoChonk::Impl final {
       Loader(*source, nullptr).load(hasExternalDraft);
       if (imagePatches) {
         Loader(*source, nullptr).vision();
-        // prepareImages waits for each image and stores its embeddings separately.
+        // prepareImage waits for its image and stores its embeddings separately.
         // Only a single lane guarantees no other text command is using the arena.
         const auto scratch = numLanes == 1 && expertStreaming.memoryBytes ? text.idleScratch() : MetalBuffer{};
         if (numLanes == 1 && expertStreaming.memoryBytes && expertStreaming.visionAdmission) {
@@ -2807,40 +2809,47 @@ void NemoChonk::reset(bool predict, uint32_t lane) {
   impl_->laneAt(lane).predict = predict && impl_->hasPredictor;
 }
 
-void NemoChonk::dropImages(uint32_t lane) { impl_->laneAt(lane).images.clear(); }
-
-metal::AllocationResult NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {
-  if (request.images.empty()) return {};
-  auto &model = *impl_;
-  const auto encode = [&] { model.encodeImages(request, laneIndex); };
-  if (model.visionWeights) {
-    // Embeddings survive the pass. Only the current image's pixels are live.
-    uint64_t retained = 0, peak = 0;
-    for (const auto &image : request.images) {
-      if (image.end() <= request.restoredTokens) continue;
-      retained += alignUp(uint64_t{image.tokens} * Impl::rowBytes);
-      peak = std::max(peak, retained + alignUp(image.pixelBytes(imagePatchPixels)));
-    }
-    if (peak) {
-      static_cast<void>(model.expertStore->releaseToFloor());
-      const auto result = model.visionWeights->withTemporaryBuffers(model.visionAdmission, peak, encode);
-      if (!result) dropImages(laneIndex);
-      return result;
-    }
-  }
-  encode();
-  return {};
+void NemoChonk::dropImages(uint32_t lane) {
+  impl_->laneAt(lane).images.clear();
+  impl_->laneAt(lane).encodedImages.clear();
 }
 
-void NemoChonk::Impl::encodeImages(const ModelRequest &request, uint32_t laneIndex) {
+NemoImageStep NemoChonk::prepareImage(const ModelRequest &request, uint32_t laneIndex) {
+  if (request.images.empty()) return {};
+  auto &model = *impl_;
+  const auto &held = model.laneAt(laneIndex).encodedImages;
+  // Embeddings survive the pass. Only the current image's pixels are live.
+  uint64_t retained = 0;
+  std::optional<size_t> next;
+  for (size_t index = 0; index < request.images.size() && !next; ++index) {
+    const auto &image = request.images[index];
+    if (image.end() <= request.restoredTokens) continue;
+    retained += alignUp(uint64_t{image.tokens} * Impl::rowBytes);
+    if (std::ranges::find(held, image.offset) == held.end()) next = index;
+  }
+  const auto encode = [&] { model.encodeImage(request, laneIndex, next); };
+  if (next && model.visionWeights) {
+    const uint64_t peak = retained + alignUp(request.images[*next].pixelBytes(imagePatchPixels));
+    static_cast<void>(model.expertStore->releaseToFloor());
+    const auto result = model.visionWeights->withTemporaryBuffers(model.visionAdmission, peak, encode);
+    if (!result) dropImages(laneIndex);
+    return {.admission = result, .encoded = static_cast<bool>(result)};
+  }
+  encode();
+  return {.encoded = next.has_value()};
+}
+
+void NemoChonk::Impl::encodeImage(const ModelRequest &request, uint32_t laneIndex, std::optional<size_t> target) {
   auto &lane = laneAt(laneIndex);
   auto pixels = request.imagePixels;
-  for (const auto &image : request.images) {
+  for (size_t index = 0; index < request.images.size(); ++index) {
+    const auto &image = request.images[index];
     const auto bytes = image.pixelBytes(imagePatchPixels);
     const auto width = image.gridWidth / 2, height = image.gridHeight / 2;
     if (image.rowSeparators != imageRowSeparators || image.end() > request.prompt.size())
       throw std::invalid_argument("invalid Pixtral image span");
-    if (image.end() <= request.restoredTokens) {
+    if (index != target) {
+      // Restored with the prefix, held by the lane already, or another call's.
       if (!image.pixelsOmitted) {
         if (pixels.size() < bytes) throw std::invalid_argument("invalid Pixtral image span");
         pixels = pixels.subspan(bytes);
@@ -2866,6 +2875,7 @@ void NemoChonk::Impl::encodeImages(const ModelRequest &request, uint32_t laneInd
         throw std::invalid_argument("invalid Pixtral image markers");
       lane.images.push_back({start, width, backend.view(output, y * width * Impl::rowBytes, width * Impl::rowBytes)});
     }
+    lane.encodedImages.push_back(image.offset);
   }
 }
 
