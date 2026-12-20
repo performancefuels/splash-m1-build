@@ -1,0 +1,55 @@
+name: Metal libraries for 1.8.2-m1.0-ds1214 (x64 pool)
+
+# AIR is host-independent. Pair these libraries with arm64 host and test
+# binaries built on the target Mac from this same commit.
+on:
+  push:
+    branches: [metal/1.8.2-m1.0-ds1214]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  metal:
+    name: Metal libraries (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26-intel, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Select newest Xcode
+        run: |
+          newest=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$newest"
+          xcodebuild -version
+      - name: Select Metal toolchain
+        run: |
+          xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+          xcrun -sdk macosx metal --version
+      - name: Build production and test libraries
+        run: |
+          libs=$(make -pn test-engine-metal PYTHON_CANDIDATES=python3 2>/dev/null \
+            | sed -n -E 's/^TEST_METAL_TARGETS :?= //p' | tr ' ' '\n' \
+            | grep -E '\.metallib$' | sort -u | tr '\n' ' ')
+          test -n "$libs"
+          make -j4 PYTHON_CANDIDATES=python3 build/splash.metallib build/host-step.metallib $libs
+          { xcodebuild -version; xcrun -sdk macosx metal --version 2>&1; } > build/metal-version.txt
+          shasum -a 256 build/*.metallib build/engine-tests/*.metallib > build/METAL-SHA256SUMS
+          cat build/metal-version.txt build/METAL-SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-1.8.2-m1.0-ds1214-${{ matrix.runner }}
+          path: |
+            build/*.metallib
+            build/engine-tests/*.metallib
+            build/metal-version.txt
+            build/METAL-SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
