@@ -244,7 +244,8 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
     return;
   }
   // One live token, with the existing indirect grids and one K partition.
-  const bool single = buffers.lanes && plan.rows() == 1 && mma && plan.tileRows() == 8 && !direct &&
+  const uint32_t live = buffers.liveRows ? buffers.liveRows : plan.rows();
+  const bool single = buffers.lanes == 1 && live == 1 && mma && !direct &&
                       !plan.narrow() && !mixed && slices.empty() && activation.empty() && shape.sharedSlices == 1 &&
                       hidden == 5120 && intermediate == 2304 && group.gate_up_columns == 72 && group.down_columns == 80 &&
                       gateUpPartitions == 1 && downPartitions == 1 && singleRowTrial("experts");
@@ -261,7 +262,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   if (singleGate) {
     graph.add("ds1214_single_gate_up", std::move(gateUpBuffers), gateUpParams,
               {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS, 1, 1});
-    graph.specialize(std::array{gate.routed.formatId});
+    graph.specialize(std::array{gate.routed.formatId, uint32_t(plan.tileRows())});
   } else {
     graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation +
                   (direct ? "_routed8" : ""),
@@ -275,7 +276,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
             {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
              down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, slots, weights.expertScales},
             downParams, {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS * downPartitions, 1, 1});
-  if (singleDown) graph.specialize(std::array{down.routed.formatId});
+  if (singleDown) graph.specialize(std::array{down.routed.formatId, uint32_t(plan.tileRows())});
   else graph.specialize(downFormats);
   graph.addresses(weights.chunks.planes());
 }

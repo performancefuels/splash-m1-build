@@ -440,10 +440,11 @@ void DeepSeek41Target::addIndexer(metal::CommandGraph &graph, const Scratch &s, 
 // the output's groups and projection into the branch; a prefill's rings
 // after each sequence's rows and captures; and the branch into the streams.
 void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s, const ops::LinearScratch &linear,
-                                    bool decode, uint32_t index, std::span<const Rows> sequences,
+                                    uint32_t decodeRows, uint32_t index, std::span<const Rows> sequences,
                                     uint32_t rows, const metal::MetalBuffer &normalized,
                                     const metal::MetalBuffer &previousMixes,
                                     std::span<const SplashKvLayer> kvLayers) const {
+  const bool decode = decodeRows != 0;
   const DeepSeek41Layout &layout = weights_.layout;
   const DeepSeek41LayerWeights &layer = weights_.layers[index];
   const bool compressed = DeepSeek41Dimensions::has(d_.compressedLayers, index);
@@ -505,7 +506,8 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
     }
     ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
                              {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F}, n);
-    if (!(decode && ops::addSingleOutputA(graph, operators_.linear(), layer.outputA, s.rotatedBack, s.joined, n))) {
+    if (!(decode && ops::addSingleOutputA(graph, operators_.linear(), layer.outputA, s.rotatedBack, s.joined,
+                                          decodeRows, n))) {
       for (uint32_t group = 0; group < d_.outputGroups; ++group) {
         ops::RowCopy::add(graph, s.rotatedBack, {0, width, group * groupWidth}, s.groupInput, {0, groupWidth, 0}, n,
                           groupWidth);
@@ -661,7 +663,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
                                            MHC_STREAMS * layout.hiddenSize),
                              *slot, chunk.buffers.captured, capture.destinationStart, capture.rows);
           }
-      addAttention(graph, s, chunk.buffers.linearScratch, false, index, sequences[c], chunk.rows,
+      addAttention(graph, s, chunk.buffers.linearScratch, 0, index, sequences[c], chunk.rows,
                    chunk.buffers.normalized, index ? s.ffnMixes : firstMixes_, kvLayers);
       ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
                                            s.mixChunks, s.ffnMixes, mhc_, chunk.rows);
@@ -742,7 +744,7 @@ void DeepSeek41Target::addVerifyInput(metal::CommandGraph &graph, const QwenVeri
   const ops::StepRows &step = input.step;
   ops::requireStepRows(step);
   const Scratch &s = *verify_;
-  const uint32_t lanes = step.lanes, stride = deepSeek41LaneStride(step), rows = deepSeek41DecodeRows(step);
+  const uint32_t lanes = step.lanes, stride = deepSeek41LaneStride(step), rows = lanes * stride;
   // The step's rows in the target's layout, their positions, each lane's row
   // count and its groups' positions.
   std::array<uint32_t, kLanes> committed{};
@@ -793,7 +795,10 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
     throw std::invalid_argument("invalid DeepSeek-V4.1 decode step");
   const std::span<const SplashKvLayer> kvLayers = kv.layers();
   const Scratch &s = *verify_;
-  const uint32_t lanes = step.lanes, stride = deepSeek41LaneStride(step), rows = deepSeek41DecodeRows(step);
+  // Dense and router reductions, the head and the state keep the release
+  // layout. Only kernels with a verified live-row equivalent take the hint.
+  const uint32_t lanes = step.lanes, stride = deepSeek41LaneStride(step), rows = lanes * stride;
+  const uint32_t live = deepSeek41DecodeRows(step);
   const uint32_t engramLayers = static_cast<uint32_t>(std::popcount(d_.engramLayers));
   std::vector<Rows> sequences;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -804,7 +809,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
     if (!sequence.auxiliaryIn || sequence.pageTables.size() != 1)
       throw std::invalid_argument("DeepSeek-V4.1 decode lane without its state");
     Rows lane_{.rowBegin = lane * stride,
-               .rows = lanes == 1 ? rows : stride,
+               .rows = stride,
                .committed = committed,
                .lane = lane,
                .pageTable = sequence.pageTables.front(),
@@ -820,7 +825,8 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
                             .output = s.ffnOut,
                             .scratch = chunk.buffers.moe,
                             .lanes = lanes,
-                            .laneRows = s.laneLayout};
+                            .laneRows = s.laneLayout,
+                            .liveRows = live};
   const ops::LinearScratch &linear = chunk.buffers.linearScratch;
   const metal::MetalBuffer hidden = chunk.buffers.hidden[1];
   addEmbedding(graph, s.tokens, hidden, rows);
@@ -831,7 +837,7 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
       addEngram(graph, s, linear, true, index, rows, engramLayers * rows * (d_.engramNgram - 1) * d_.engramHeads, false);
     if (const auto slot = geometry_.captureSlot(index))
       addStreamCapture(graph, s.streams, *slot, d.capturedTargetHidden, 0, rows);
-    addAttention(graph, s, linear, true, index, sequences, rows, chunk.buffers.normalized,
+    addAttention(graph, s, linear, live, index, sequences, rows, chunk.buffers.normalized,
                  index ? s.ffnMixes : firstMixes_, kvLayers);
     ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
                                          s.mixChunks, s.ffnMixes, mhc_, rows);

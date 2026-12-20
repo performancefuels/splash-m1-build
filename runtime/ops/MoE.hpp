@@ -571,6 +571,8 @@ struct MoeBuffers final {
   metal::MetalBuffer laneRows;
   // Optional per-row image-token mask (uint8_t[rows]) for VL selection bias.
   metal::MetalBuffer imageRows = {};
+  // Known live rows of a single-lane decode; zero keeps the plan's span.
+  uint32_t liveRows = 0;
 };
 
 // What a MoE block's combine reads (kernels/shared/moe.metal moe_combine):
