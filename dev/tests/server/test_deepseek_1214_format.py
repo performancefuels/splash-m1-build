@@ -44,6 +44,19 @@ class DeepSeek1214ServingTests(Template1214, release_1017.DeepSeekServingTests):
 
 
 class DeepSeek1214PromptTests(Template1214, release_1017.DeepSeekPromptTests):
+    def test_text_only_parts_do_not_insert_a_blank_line_into_the_prompt(self):
+        parts = [
+            {"type": "text", "text": "Read\n"},
+            {"type": "text", "text": "this."},
+        ]
+        body = fixtures.chat_body(
+            messages=[{"role": "user", "content": parts}], reasoning_effort="none"
+        )
+        self.assertEqual(
+            self.frontend().apply_template(body, deadline=fixtures.FOREVER),
+            "<｜begin▁of▁sentence｜><｜User｜>Read\nthis.<｜Assistant｜></think>",
+        )
+
     def test_requests_render_as_the_reference_encoder_renders_them(self):
         frontend = self.frontend()
         for case in CASES:

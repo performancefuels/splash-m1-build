@@ -716,7 +716,8 @@ class Frontend:
             normalize_messages(
                 body.get("messages"),
                 vision=self.vision,
-                frames_text_parts=self.chat_templates.frames_text_parts,
+                frames_text_parts=not self.chat_format.join_text_parts
+                and self.chat_templates.frames_text_parts,
             )
         )
         # Every declaration's tools share one name space, tool_choice and

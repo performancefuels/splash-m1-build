@@ -336,6 +336,9 @@ class ChatFormat:
     # however many blocks it renders them in; it ends where the first of
     # these begins (frontend._head_tokens).
     turn_openings: tuple[str, ...]
+    # Join text-only parts even when the template separates them. DeepSeek's
+    # blank lines would change the prompt at every client-side text split.
+    join_text_parts: bool = False
     # The template's placeholder for one image, one token, which the server
     # widens to the image's tokens; None for a template without one, or for a
     # family that serves text alone.
@@ -560,6 +563,7 @@ DEEPSEEK = ChatFormat(
     calls_end_reasoning=False,
     message_boundary="<｜Assistant｜>",
     turn_openings=("<｜User｜>", "<｜Assistant｜>"),
+    join_text_parts=True,
     image_pad=DEEPSEEK_IMAGE,
     refused_placeholder=DEEPSEEK_IMAGE,
     efforts=(("minimal", "low"), ("medium", "high"), ("xhigh", "max")),
