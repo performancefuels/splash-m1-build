@@ -1873,26 +1873,27 @@ int moe(MetalBackend &backend) {
       else
         compareTo(run, widestSplit, label);
     }
-    // Steps of 16 and 12 rows on 16-row tiles (selectMoe's decode tile past 8 rows): each pass inside its fp64
-    // interval and bitwise the passes apart (runPlan, gguf_moe_test_m16_*), a row bitwise where its routes ran the
-    // same tile kinds as in the widest step.
+    // Keep 16- and 12-row steps together on one tile per expert. Apple7/8 have no M16 pipeline:
+    // their M32 kernel selects two 8-row fragments for 9..16 live rows (moe_mma_live_rows).
+    const MoeConfig medium = moeConfig(backend, mmaTiles(backend) ? MoeExpertTile::M32 : MoeExpertTile::M16);
     MoeRun widest16;
     for (const uint32_t rows : {16u, 12u}) {
-      const MoePlan plan = MoE::plan(shape, rows, MoeConfig{MoeExpertTile::M16});
-      const std::string label = formats + " decode rows=" + std::to_string(rows) + " on 16-row tiles";
+      const MoePlan plan = MoE::plan(shape, rows, medium);
+      const std::string label = formats + " decode rows=" + std::to_string(rows) + " on " +
+                                std::to_string(plan.tileRows()) + "-row tiles";
       const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
-      compareChained(rows, MoeConfig{MoeExpertTile::M16}, run, label);
+      compareChained(rows, medium, run, label);
       if (widest16.output.empty())
         widest16 = run;
       else
         compareTo(run, widest16, label);
     }
-    printf("%-20s staged   decode B1-%u (%s12 and 16 rows on 16-row tiles, %u chained "
+    printf("%-20s staged   decode B1-%u (%s12 and 16 rows on %u-row tiles, %u chained "
            "runs), prefill 263/27/9/8: gate/up %.2f%% and down "
            "%.2f%% of outputs differ from "
            "bf16(fp64), errors at most %.1e/%.1e of sum|x w|, %u rows compared bitwise, %u across tile kinds %s\n",
            formats.c_str(), SPLASH_MAXIMUM_BATCH_WIDTH, stagedSplitFits ? "B1-4 also in two K partitions, " : "",
-           chainedRuns, 100.0 * stats.gateUpFlips / (stats.outputs / 2),
+           uint32_t(medium.expertTile), chainedRuns, 100.0 * stats.gateUpFlips / (stats.outputs / 2),
            100.0 * stats.downFlips / stats.outputs,
            stats.gateUpWorst, stats.downWorst, compared, acrossKinds, failures > before ? "FAIL" : "ok");
     prefill32(m, products, formats);
