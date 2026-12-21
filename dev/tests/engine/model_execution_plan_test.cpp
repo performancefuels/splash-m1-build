@@ -744,6 +744,14 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
   }
 }
 
+void checkDeepSeekScratch() {
+  const model::DeepSeek41Layout layout;
+  const auto bytes = model::qwenTargetScratchBytes(layout, {}, model::kPrefillGroupChunks, 144);
+  // Sum of MTLBuffer.allocatedSize on M2 Max, including the tail of each independent allocation.
+  require(bytes.prefill >= 1'208'624'384ull && bytes.decode >= 180'569'984ull,
+          "DeepSeek scratch plan does not cover Metal's prefill and decode allocations");
+}
+
 void checkInklingMixScratch() {
   const model::Inkling2LoopLayout layout;
   model::RuntimeGeometry geometry;
@@ -1239,6 +1247,7 @@ int main() {
     checkDenseHalves();
     checkPrefillInt8Scratch();
     checkAneFfnSplitScratch();
+    checkDeepSeekScratch();
     checkInklingMixScratch();
     checkFamilyActivations();
     checkLaneScratch(loadedModel<model::Qwen3_8Weights>());

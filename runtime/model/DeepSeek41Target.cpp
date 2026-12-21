@@ -1,5 +1,6 @@
 #include "model/DeepSeek41Target.hpp"
 
+#include "Checked.hpp"
 #include "metal/abi/LatentAttention.h"
 #include "metal/abi/LatentIndex.h"
 #include "model/EngramHash.hpp"
@@ -172,8 +173,8 @@ void layoutScratch(const DeepSeek41Layout &layout, const ops::ManifoldHyperShape
 // The fixed buffers beside the scratch: the RoPE frequencies, the first
 // mix's weights and the MoE's zeros of a chunk's rows.
 uint64_t fixedBytes(const DeepSeek41Layout &layout) {
-  return 2 * uint64_t{layout.rotaryPairs} * 4 + uint64_t{kPrefillRows} * MHC_MIXES * 4 +
-         uint64_t{kPrefillRows} * layout.hiddenSize * 2;
+  return 2 * alignUp(uint64_t{layout.rotaryPairs} * 4) + alignUp(uint64_t{kPrefillRows} * MHC_MIXES * 4) +
+         alignUp(uint64_t{kPrefillRows} * layout.hiddenSize * 2);
 }
 
 } // namespace
@@ -184,7 +185,8 @@ QwenTargetScratchBytes DeepSeek41Target::scratchBytes(const DeepSeek41Layout &la
   QwenTargetScratchBytes bytes{.prefill = fixedBytes(layout)};
   const auto counter = [](uint64_t &total) {
     return [&total](uint64_t size, const char *) {
-      total += std::max<uint64_t>(size, 16);
+      // Each buffer can take a final partial page. Charge actual sizes once allocated.
+      total += alignUp(std::max<uint64_t>(size, 16));
       return metal::MetalBuffer{};
     };
   };
@@ -224,8 +226,9 @@ DeepSeek41Target::DeepSeek41Target(const DeepSeek41Weights &weights, const QwenT
     throw std::invalid_argument("DeepSeek-V4.1 KV sources do not match its pages");
   const auto allocate = [&](uint64_t &total) {
     return [&](uint64_t bytes, const char *label) {
-      total += std::max<uint64_t>(bytes, 16);
-      return backend_.allocateBuffer(std::max<uint64_t>(bytes, 16), metal::BufferStorage::Shared, label);
+      auto buffer = backend_.allocateBuffer(std::max<uint64_t>(bytes, 16), metal::BufferStorage::Shared, label);
+      total += buffer.allocatedBytes();
+      return buffer;
     };
   };
   const auto upload = [&](const auto &values, const char *label) {

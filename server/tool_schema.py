@@ -962,6 +962,17 @@ def _keyword(node, key, kind, default):
     return value if isinstance(value, kind) else default
 
 
+def _allows_object(node):
+    """Reject only types that explicitly rule out an object. Unknown type
+    names in non-strict schemas impose no constraint."""
+    if not isinstance(node, dict):
+        return node is not False
+    kind = _keyword(node, "type", (str, list), "object")
+    if isinstance(kind, str):
+        return _json_type(kind) in (None, "object")
+    return any(_json_type(name) in (None, "object") for name in kind)
+
+
 def _charge(budget, size):
     """Take `size` from what a framing budget has left, refusing what it
     cannot hold."""
@@ -1026,17 +1037,11 @@ def _argument_shape(root, budget):
     references = {}
 
     def project(node, visiting):
-        if node is False:
+        if not _allows_object(node):
             return None
         if not isinstance(node, dict):
             # True constrains nothing, as does a value that is not a schema.
             node = {}
-        kind = _keyword(node, "type", (str, list), "object")
-        names = [kind] if isinstance(kind, str) else kind
-        # A type allows no object only where it names JSON types alone, none
-        # of them object.
-        if all(_json_type(name) not in (None, "object") for name in names):
-            return None
         properties = dict(_keyword(node, "properties", dict, {}))
         additional = node.get("additionalProperties", True)
         patterns = list(_keyword(node, "patternProperties", dict, {}).values())
@@ -1595,6 +1600,12 @@ def normalize_tools(
             schema = {}
         if not isinstance(schema, (dict, bool)):
             raise APIError(400, f"invalid tool schema for {name}")
+        if (
+            syntax is not None
+            and syntax.requires_object_parameters
+            and not _allows_object(schema)
+        ):
+            raise APIError(400, f"tool parameters must allow a JSON object for {name}")
         strict = function.get("strict")
         if strict is not None and not isinstance(strict, bool):
             raise APIError(400, f"strict must be a boolean for tool {name}")

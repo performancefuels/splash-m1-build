@@ -103,6 +103,17 @@ __attribute__((always_inline)) inline void gguf_staged_tile_walk(uint step_begin
   gguf_staged_walk(step_begin, step_end, step_first, step);
 }
 
+// Four lanes copy a row of the coherent intermediate. Zero the tail without reading the next expert.
+template <ushort Rows, class Input>
+inline void stage_coherent_rows(Input input, uint input_size, uint live, uint lane, threadgroup half *stage) {
+  auto left = reinterpret_cast<threadgroup uint4 *>(stage);
+  auto source = reinterpret_cast<device coherent(device) const uint4 *>(input);
+  const uint col = lane % 4;
+#pragma unroll
+  for (uint row = lane / 4; row < Rows; row += 8)
+    left[row * 4 + col] = row < live ? source[ulong(row) * (input_size / 8) + col] : uint4(0);
+}
+
 // The staged tile loop without the store, over steps [step_begin, step_end) of K from step_first, wrapping: the
 // Threads threads (thread_index among them) dequantize one KS-input step of the Cols columns into the stage, meet at a
 // barrier (a simdgroup's when one simdgroup stages alone, the threadgroup's otherwise), and, when `matmuls`, run the
@@ -148,13 +159,7 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
     threadgroup half *buf = kCoherentInput<Input> ? stage : stage + buffer * (KS * Cols);
     if constexpr (kCoherentInput<Input>) {
       static_assert(Threads == 32 && KS == 32 && Rows <= Cols, "one input tile fits the second stage");
-      // Four lanes copy one row. Zero the tail without reading the next expert.
-      auto left = reinterpret_cast<threadgroup uint4 *>(stage + KS * Cols);
-      auto source = reinterpret_cast<device coherent(device) const uint4 *>(input + step * KS);
-      const uint col = thread_index % 4;
-#pragma unroll
-      for (uint row = thread_index / 4; row < Rows; row += 8)
-        left[row * 4 + col] = row < uint(input_rows.extent(0)) ? source[ulong(row) * (input_size / 8) + col] : uint4(0);
+      stage_coherent_rows<Rows>(input + step * KS, input_size, uint(input_rows.extent(0)), thread_index, stage + KS * Cols);
     }
 #pragma unroll
     for (ushort it = 0; it < IPT; ++it) {

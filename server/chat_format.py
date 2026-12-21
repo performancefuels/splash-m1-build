@@ -96,6 +96,7 @@ class ToolCallSyntax:
     # reads one from the name, as DeepSeek's reads the text before a name's
     # first "::" (refuses_name). None where it reads none.
     namespace_separator: str | None = None
+    requires_object_parameters: bool = False
 
     def __post_init__(self):
         """A call's name ends at a tag after it (name_end). A "json" call
@@ -268,6 +269,7 @@ DEEPSEEK_DSML = ToolCallSyntax(
     calls_close=f"</{DSML} calls>",
     call_end="\n",
     namespace_separator="::",
+    requires_object_parameters=True,
 )
 
 

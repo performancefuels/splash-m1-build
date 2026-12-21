@@ -2521,7 +2521,7 @@ void partialExpertInput(MetalBackend &backend) {
   const std::vector<float> poison(8 * 32, -1.0f);
   const MetalBuffer output = upload(backend, poison.data(), poison.size() * sizeof(float), "partial-output");
   CommandGraph graph;
-  graph.add("gguf_moe_test_partial",
+  graph.add(mmaTiles(backend) ? "gguf_moe_test_partial_mma" : "gguf_moe_test_partial",
             {bfloatBuffer(backend, rows, "partial-input"), bfloatBuffer(backend, weights, "partial-weights"),
              upload(backend, scales.data(), scales.size() * sizeof(float), "partial-scales"), output},
             {1, 1, 1}, {32, 1, 1});

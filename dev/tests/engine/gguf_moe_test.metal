@@ -6,6 +6,7 @@
 // theirs. A softcapped routing's up pass (Activation, kernels/common/softcapped_swiglu.h) writes
 // bf16(Activation::value(bf16(up), gate)) instead.
 #pragma clang fp reassociate(off)
+#include "metal/kernels/common/gguf_mma_tile.h"
 #include "metal/kernels/common/moe_gguf_expert_tile.h"
 #include "metal/kernels/common/softcapped_swiglu.h"
 
@@ -28,6 +29,39 @@ kernel void gguf_moe_test_partial(device coherent(device) bfloat *input [[buffer
                                    lane, lane, 0, 2, 0, acc, gguf_moe_test_format<FmtBF1664>(),
                                    moe_tile_input_rows<8, true>(3));
   gguf_elements(acc, [&](uint r, uint c, float v) { output[r * 32 + c] = v; });
+}
+
+// Apple7/8 cannot rely on the MPP matmul pipeline. Exercise the same coherent row load with the native
+// simdgroup tile, including the discarded sums, rather than clamping the input or masking the output.
+namespace gguf_mma {
+struct PartialInput {
+  device coherent(device) bfloat *input;
+  threadgroup half *left;
+  uint lane;
+};
+
+template <uint FM>
+inline void load_inputs(PartialInput x, uint width, uint k0, sgmatrix::Lane l, thread uint2 (&v)[FM][2]) {
+  static_assert(FM == 1, "one partial row fragment");
+  stage_coherent_rows<8>(x.input + k0, width, uint(moe_tile_input_rows<8, true>(3).extent(0)), x.lane, x.left);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  const uint k = 4 * (l.fm >> 1) + 16 * (l.fm & 1);
+  for (uint e = 0; e < 2; ++e)
+    v[0][e] = *reinterpret_cast<threadgroup const uint2 *>(x.left + (l.fn + e) * kStep + k);
+}
+} // namespace gguf_mma
+
+kernel void gguf_moe_test_partial_mma(device coherent(device) bfloat *input [[buffer(0)]],
+                                      device uchar *weights [[buffer(1)]], device uchar *meta [[buffer(2)]],
+                                      device float *output [[buffer(3)]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup half left[8 * gguf_mma::kStep];
+  threadgroup half stage[gguf_mma::kSimdgroupStage];
+  threadgroup half2 table[kQuantPairTableEntries];
+  float2 acc[gguf_mma::FN][1];
+  gguf_mma::zero(acc);
+  gguf_mma::accumulate<FmtBF1664, 1>(gguf_mma::PartialInput{input, left, lane}, weights, weights, meta, 64, 0,
+                                     stage, table, lane, 0, 2, acc);
+  gguf_mma::elements(acc, sgmatrix::lane_map(lane), [&](uint r, uint c, float v) { output[r * 32 + c] = v; });
 }
 
 // A reference pass's tile in format F, out of line, as the production gate/up pass's tiles are

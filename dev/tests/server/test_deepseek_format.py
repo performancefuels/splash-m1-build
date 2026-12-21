@@ -1456,6 +1456,28 @@ class DeepSeekServingTests(fixtures.HarnessTestCase):
             f"The page reads {DEEPSEEK_IMAGE} here.", tokenizer.decode(tokens)
         )
 
+    def test_dsml_parameters_must_admit_an_object_even_without_strict(self):
+        harness = self.harness()
+        for schema in ({"type": "string"}, {"type": ["array", "null"]}, False):
+            with self.subTest(schema=schema):
+                body = self.body()
+                body["tools"][0]["function"]["parameters"] = schema
+                status, _, payload = harness.request(
+                    "POST", "/v1/chat/completions", body
+                )
+                self.assertEqual(status, 400, payload)
+                self.assertEqual(
+                    json.loads(payload)["error"]["type"], "invalid_request_error"
+                )
+
+    def test_dsml_parameters_may_allow_an_object_in_a_union(self):
+        output = [[41], [42], [43], [44], [45], [46], [47]]
+        harness = self.harness(fixtures.Plan(output))
+        body = self.body()
+        body["tools"][0]["function"]["parameters"] = {"type": ["object", "null"]}
+        status, _, payload = harness.request("POST", "/v1/chat/completions", body)
+        self.assertEqual(status, 200, payload)
+
     def test_a_tool_whose_name_holds_dsml_markup_is_refused(self):
         harness = self.harness()
         name = f"read{DSML}file"
