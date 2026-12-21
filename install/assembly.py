@@ -406,9 +406,9 @@ def metadata_key(file_records):
     )
 
 
-def derived_metadata(models_root: Path, files, records):
+def derived_metadata(models_root: Path, files, records, *, previous=None):
     """The key and the files, by assembly path, of the metadata derived from
-    the GGUF files among files (assembly path -> source file): derived once,
+    the GGUF files among files (assembly path -> source file): derived once
     and again when its entry is damaged. records maps each source file to
     its record (file_record). Call it under the installation lock."""
     names = _metadata_inputs(files)
@@ -419,7 +419,7 @@ def derived_metadata(models_root: Path, files, records):
     # order); the vision projector comes last.
     derive = [inputs[0]] + ([files[GGUF_VISION]] if GGUF_VISION in files else [])
 
-    def write(stage):
+    def generate():
         contents = gguf.derived_files(*derive)
         # A source written while it was read no longer has its record's times.
         current = [
@@ -428,11 +428,35 @@ def derived_metadata(models_root: Path, files, records):
         ]
         if current != sources:
             raise models.ModelError("GGUF source changed while reading metadata")
-        for name, data in contents.items():
-            _write_durably(stage / name, data)
-        hashes = {
+        return contents, {
             name: hashlib.sha256(data).hexdigest() for name, data in contents.items()
         }
+
+    # The engine fingerprints the entire assembly, including the paths and
+    # times of the derived files. A new adapter need not discard a local
+    # model's prefix cache if it still produces exactly the same bytes.
+    generated = None
+    if (
+        previous
+        and previous.get("metadata")
+        and previous["metadata"] != key
+        and _metadata_inputs(previous["files"]) == names
+        and all(previous["files"][name] == records[files[name]] for name in names)
+    ):
+        prior = models_root / ".metadata" / previous["metadata"]
+        try:
+            prior_hashes = _check_metadata(prior)
+        except (OSError, models.ModelError):
+            pass  # A damaged old entry cannot be reused.
+        else:
+            generated = generate()
+            if prior_hashes == generated[1]:
+                key = previous["metadata"]
+
+    def write(stage):
+        contents, hashes = generated if generated is not None else generate()
+        for name, data in contents.items():
+            _write_durably(stage / name, data)
         _write_durably(stage / "files.json", models.json_bytes(hashes))
 
     entry = models_root / ".metadata" / key
@@ -450,6 +474,7 @@ def _check_metadata(entry):
     for name in gguf.DERIVED_FILES:
         if models.sha256(entry / name) != hashes[name]:
             raise models.ModelError("prepared GGUF metadata changed: " + name)
+    return hashes
 
 
 def hold_locked(assembly: Path):

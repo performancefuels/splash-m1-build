@@ -190,6 +190,31 @@ class LocalModelTest(unittest.TestCase):
         self.assertIn("target/model-Q4_K_M.gguf", record["files"])
         self.assertEqual(record["vision_format"], "none")
 
+    def test_local_gguf_keeps_its_cache_identity_only_for_identical_metadata(self):
+        target = self.gguf(self.root / "model.gguf")
+        first = self.prepare(target, "none")
+        original = assembly.verify(first, full=True)
+        adapter = self.root / "gguf.py"
+        adapter.write_text("a new adapter\n")
+        with mock.patch.object(local.gguf, "__file__", str(adapter)):
+            self.assertEqual(self.prepare(target, "none"), first)
+            self.assertEqual(assembly.verify(first, full=True), original)
+
+            # A self-consistent entry with other bytes is not interchangeable.
+            template = first / "tokenizer/chat_template.jinja"
+            expected = template.read_bytes()
+            template.write_bytes(expected + b"stale")
+            manifest = template.resolve().parents[1] / "files.json"
+            hashes = models.read_json(manifest)
+            hashes["tokenizer/chat_template.jinja"] = models.sha256(template)
+            manifest.write_bytes(models.json_bytes(hashes))
+            repaired = self.prepare(target, "none")
+            self.assertNotEqual(repaired, first)
+            self.assertEqual(
+                (repaired / "tokenizer/chat_template.jinja").read_bytes(), expected
+            )
+            assembly.verify(repaired, full=True)
+
     def test_a_lora_adapter_is_linked_for_the_engine_to_apply(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
         draft = draft_dir(self.root / "draft", MOE)

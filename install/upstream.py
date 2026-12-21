@@ -1841,7 +1841,12 @@ def publish(
                 )
         if record["target_format"] == "gguf":
             record["metadata"], derived = assembly.derived_metadata(
-                models_root, files, records
+                models_root,
+                files,
+                records,
+                previous=previous
+                if record["sources"]["target"]["revision"] is None
+                else None,
             )
             files = files | derived
             records |= _file_records(previous, derived.values())
