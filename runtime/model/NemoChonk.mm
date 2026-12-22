@@ -11,6 +11,7 @@
 #include "model/GgufTarget.hpp"
 #include "model/LatentExpertStore.hpp"
 #include "model/Model.hpp"
+#include "model/NanoPacking.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightImages.hpp"
 #include "ops/DraftAttention.hpp"
@@ -28,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 #include <string>
@@ -199,8 +201,10 @@ public:
       ffn.writer = writer(p + "ffn_connection.writer.");
       const auto f = p + (routed ? "shared_experts." : "ffn.ffn.");
       const uint32_t hidden = routed ? LATENT_HIDDEN : 12288;
-      ffn.up = trunkMatrix(f + "w1", hidden, WIDE_WIDTH);
-      ffn.down = trunkMatrix(f + "w2", WIDE_WIDTH, hidden);
+      // Preserve the edited Heretic shared outputs, plus every attention,
+      // routing, vision, vocabulary and prediction projection.
+      ffn.up = feedForward(f + "w1", hidden, WIDE_WIDTH, ffnBits_);
+      ffn.down = feedForward(f + "w2", WIDE_WIDTH, hidden, routed && i >= 11 && i <= 31 ? 0 : ffnBits_);
       if (routed)
         ffn.shortcut = Shortcut{reader(p + "shortcut_moe_reader.", p + "shortcut_moe_pre_norm."), latent(p)};
     }
@@ -232,7 +236,9 @@ public:
 
   Weights load(bool skipPredictor = false) const {
     Weights result;
-    result.embedding = tensor("tok_embeddings.weight", {NemoChonk::vocabulary, WIDE_WIDTH});
+    const uint32_t bits = storage_ ? nano::precision("SPLASH_NANO_EMBED", 8) : 0;
+    result.embedding = bits ? packed("tok_embeddings", NemoChonk::vocabulary, WIDE_WIDTH, bits)
+                            : tensor("tok_embeddings.weight", {NemoChonk::vocabulary, WIDE_WIDTH});
     for (size_t i = 0; i < kLayers.size(); ++i) {
       if (kLayers[i] == 'E') continue;
       result.layers.push_back(loadLayer(i));
@@ -259,6 +265,37 @@ private:
   MetalBackend *backend_;
   bool quantizeTrunk_;
   std::vector<std::vector<LatentExpertSource>> *streamSources_;
+  const uint32_t ffnBits_ = storage_ ? nano::precision("SPLASH_NANO_FFN", 6) : 0;
+
+  MetalBuffer packed(const std::string &name, uint32_t out, uint32_t in, uint32_t bits) const {
+    const auto &t = require(name + ".weight", {out, in}, "BF16");
+    const uint64_t n = uint64_t{out} * in;
+    const uint64_t bytes = n * bits / 8;
+    return storage_->loadBuffer(name + ".q" + std::to_string(bits), bytes + n / 16,
+      [&t, n, bytes, bits](std::span<uint8_t> dst, const MetalBuffer &) {
+        // Avoid another full embedding allocation, including on restore.
+        constexpr uint64_t chunk = 1u << 20;
+        auto raw = std::make_unique_for_overwrite<uint16_t[]>(std::min(n, chunk));
+        auto *scales = reinterpret_cast<uint16_t *>(dst.data() + bytes);
+        for (uint64_t i = 0; i < n; i += chunk) {
+          const uint64_t size = std::min(chunk, n - i);
+          t.read(i * 2, {reinterpret_cast<uint8_t *>(raw.get()), size * 2});
+          auto *lo = dst.data() + (bits == 8 ? i : i / 2);
+          if (bits == 8) nano::pack<8>(raw.get(), lo, nullptr, scales + i / 32, size);
+          else if (bits == 6) nano::pack<6>(raw.get(), lo, dst.data() + n / 2 + i / 4, scales + i / 32, size);
+          else nano::pack<4>(raw.get(), lo, nullptr, scales + i / 32, size);
+        }
+        t.file->checkUnchanged();
+      });
+  }
+
+  TextMatrix feedForward(const std::string &name, uint32_t out, uint32_t in, uint32_t bits) const {
+    if (!bits) return trunkMatrix(name, out, in);
+    const uint64_t n = uint64_t{out} * in;
+    const uint64_t bytes = n * bits / 8;
+    const auto buffer = packed(name, out, in, bits);
+    return {backend_->view(buffer, 0, bytes), out, in, backend_->view(buffer, bytes, n / 16), bits};
+  }
 
   const SourceTensor &require(const std::string &name, const std::vector<uint64_t> &shape, const char *type) const {
     const auto &t = source_.require(name);
@@ -1790,6 +1827,15 @@ struct NemoChonk::Impl final {
     }
     std::error_code fsErr;
     const bool isSafetensors = std::filesystem::is_regular_file(directory / "params.json", fsErr);
+    const auto embedBits = nano::precision("SPLASH_NANO_EMBED", 8);
+    const auto denseBits = nano::precision("SPLASH_NANO_FFN", 6);
+    if (embedBits || denseBits || std::getenv("SPLASH_NANO_MIX") || std::getenv("SPLASH_NANO_TRACE")) {
+      if (!isSafetensors || !quantizeTrunk || hasExternalDraft || !expertStreaming.memoryBytes || numLanes != 1)
+        throw std::invalid_argument("Nano packing requires single-lane native streamed Q8 and built-in MTP");
+      std::fprintf(stderr, "Nano trial embedding=%u ffn=%u mixed=%d trace=%d\n", embedBits ? embedBits : 16,
+                   denseBits ? denseBits : 8, std::getenv("SPLASH_NANO_MIX") != nullptr,
+                   std::getenv("SPLASH_NANO_TRACE") != nullptr);
+    }
     if (isSafetensors) {
       source = std::make_shared<SafetensorsCheckpoint>(directory);
       checkParameters(directory, imagePatches != 0);

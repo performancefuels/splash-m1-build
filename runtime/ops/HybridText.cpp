@@ -7,6 +7,9 @@
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <fstream>
 #include <stdexcept>
 
 namespace splash::ops {
@@ -18,6 +21,20 @@ namespace {
 constexpr uint32_t kQuery = SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
 constexpr uint32_t kIndex = SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH;
 constexpr uint32_t kScoreRows = 64;
+
+// No target or predictor state is live in input/update before the gather.
+// Keep the original GPU-produced IDs intact for verification and MTP.
+bool gatherPacked(CommandGraph &graph, const MetalBuffer &ids, const MetalBuffer &table, uint32_t rows,
+                  const MetalBuffer &values, const MetalBuffer &indices) {
+  constexpr uint32_t count = 262144u * WIDE_WIDTH;
+  if (table.sizeBytes() >= uint64_t{count} * 2) return false;
+  const uint32_t bits = table.sizeBytes() == count + count / 16 ? 8 : 4;
+  const uint32_t bytes = bits == 8 ? count : count / 2;
+  if (table.sizeBytes() != bytes + count / 16) throw std::invalid_argument("invalid packed embedding size");
+  graph.add("nano_gather", {ids, table, values, indices}, std::array<uint32_t, 2>{bits, bytes},
+            {WIDE_WIDTH / 256, rows, 1});
+  return true;
+}
 
 uint32_t mqaSplitCount(uint32_t maxKeys, uint32_t rows) noexcept {
   if (rows > 16u || maxKeys <= SPARSE_MQA_SPLIT_KEYS) return 1u;
@@ -125,6 +142,25 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
   requireBytes(out, uint64_t{rows} * m.outputs * (floatOutput ? 4 : 2), "text output");
   const auto gpu = backend_.capabilities().gpuClass();
   const bool hasMpp = gpu >= GpuClass::Apple9;
+  if (m.packedBits) {
+    if ((m.packedBits != 4 && m.packedBits != 6) || m.inputs % 32 || floatOutput)
+      throw std::invalid_argument("invalid packed FFN projection");
+    const uint32_t n = m.inputs * m.outputs;
+    requireBytes(m.values, uint64_t{n} * m.packedBits / 8, "FFN codes");
+    requireBytes(m.scales, n / 16, "FFN scales");
+    if (rows >= 9 && m.outputs % DenseLinear::kOutputMultiple == 0 && m.inputs % DenseLinear::kInputMultiple == 0 &&
+        m.outputs <= zeros_.sizeBytes() / 2 && uint64_t{n} * 2 <= unpacked_.sizeBytes() &&
+        x.sizeBytes() >= uint64_t{DenseLinear::paddedRows(rows)} * m.inputs * 2) {
+      graph.add("nano_unpack", {m.values, m.scales, unpacked_}, std::array<uint32_t, 2>{n, m.packedBits},
+                {n / 1024, 1, 1});
+      linear_.add(graph, DenseWeights{unpacked_, zeros_}, m.outputs, m.inputs, x, out, rows);
+    } else {
+      graph.add("nano_ffn", {x, m.values, m.scales, out},
+                std::array<uint32_t, 5>{m.inputs, m.outputs, rows, m.packedBits, static_cast<uint32_t>(epilogue)},
+                {(m.outputs + 3) / 4, (rows + 3) / 4, 1}, {128, 1, 1});
+    }
+    return;
+  }
   if (m.isQ8()) {
     if (m.inputs % 32 != 0) throw std::invalid_argument("Q8 text matrix requires inputs % 32 == 0");
     requireBytes(m.values, uint64_t{m.inputs} * m.outputs, "Q8 text codes");
@@ -328,8 +364,8 @@ void HybridText::projectSplit3(CommandGraph &graph, const TextMatrix &m, const M
 void HybridText::embed(CommandGraph &graph, const MetalBuffer &tokens, const MetalBuffer &table, uint32_t rows) const {
   if (!rows || rows > capacity_) throw std::invalid_argument("invalid embedding rows");
   requireBytes(tokens, uint64_t{rows} * 4, "token IDs");
-  requireBytes(table, uint64_t{262144} * WIDE_WIDTH * 2, "token table");
-  graph.add("wide_embed", {tokens, table, streams}, {WIDE_WIDTH / 256, rows, 1});
+  const bool packed = gatherPacked(graph, tokens, table, rows, input, update);
+  graph.add("wide_embed", {packed ? update : tokens, packed ? input : table, streams}, {WIDE_WIDTH / 256, rows, 1});
 }
 
 void HybridText::read(CommandGraph &graph, const WideReader &r, const MetalBuffer &out, uint32_t rows) const {
@@ -421,6 +457,21 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
   } else if (rows >= 2) {
     graph.add("latent_group", {routes_, grouped_, tileDescs_},
               GroupParams{count, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+  }
+  // Opt-in calibration only. Record the input and actual router weight of
+  // each selected expert before the mixer can reuse its scratch.
+  static const char *trace = std::getenv("SPLASH_NANO_TRACE");
+  if (trace && w.stream && w.streamLayer < 28) {
+    graph.host([layer = w.streamLayer, rows, ids = routes_, weights = scales_, x = latent_] {
+      static std::ofstream file(trace, std::ios::binary | std::ios::app);
+      const uint32_t header[] = {layer, rows};
+      file.write(reinterpret_cast<const char *>(header), sizeof(header));
+      file.write(static_cast<const char *>(ids.contents()), rows * LATENT_ROUTES * 4);
+      file.write(static_cast<const char *>(weights.contents()), rows * LATENT_ROUTES * 4);
+      file.write(static_cast<const char *>(x.contents()), rows * LATENT_WIDTH * 2);
+      file.flush();
+      if (!file) throw std::runtime_error("writing Nano calibration trace");
+    });
   }
 }
 
@@ -771,10 +822,11 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
   if (!rows || rows > capacity_) throw std::invalid_argument("invalid prediction range");
   requireBytes(ids, uint64_t{rows} * 4, "prediction tokens");
   requireBytes(hidden, uint64_t{rows} * WIDE_WIDTH * 2, "prediction hidden rows");
-  requireBytes(embedding, uint64_t{262144} * WIDE_WIDTH * 2, "prediction embeddings");
+  const bool packed = gatherPacked(graph, ids, embedding, rows, input, update);
   for (const auto &weight : {w.normE, w.normH, w.attentionNorm, w.shortcutNorm, w.ffnNorm, w.outputNorm})
     requireBytes(weight, WIDE_WIDTH * 2, "prediction norm");
-  graph.add("prediction_pair", {ids, embedding, hidden, w.normE, w.normH, expanded_}, {2, rows, 1});
+  graph.add("prediction_pair", {packed ? update : ids, packed ? input : embedding, hidden, w.normE, w.normH, expanded_},
+            {2, rows, 1});
   project(graph, w.projection, expanded_, prediction, rows);
   auto norm = [&](MetalBuffer weight, MetalBuffer out) {
     graph.add("prediction_norm", {prediction, std::move(weight), std::move(out)}, {rows, 1, 1});

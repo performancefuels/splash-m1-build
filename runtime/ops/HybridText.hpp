@@ -21,10 +21,11 @@ struct AttentionLane final {
 struct TextMatrix final {
   metal::MetalBuffer values;
   uint32_t outputs, inputs;
-  // Optional symmetric block-32 Q8_0 BF16 scales [outputs, inputs/32]; when
-  // set, `values` stores int8 codes [outputs, inputs] instead of BF16 weights.
+  // Block-32 BF16 scales. The default scaled format is Q8, with Q4/Q6
+  // restricted to the selected feed-forward projections.
   metal::MetalBuffer scales{};
-  [[nodiscard]] bool isQ8() const noexcept { return static_cast<bool>(scales); }
+  uint32_t packedBits = 0;
+  [[nodiscard]] bool isQ8() const noexcept { return !packedBits && static_cast<bool>(scales); }
 };
 
 struct DraftHeadMatrix final {

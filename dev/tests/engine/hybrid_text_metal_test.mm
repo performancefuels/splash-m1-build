@@ -38,6 +38,8 @@ MetalBuffer zeros(MetalBackend &backend, uint64_t bytes) {
 
 uint16_t *bits(MetalBuffer b) { return static_cast<uint16_t *>(b.contents()); }
 
+#include "NanoPackedTest.inc"
+
 // Deferred image weights must be all-or-nothing even if a read fails after
 // the first allocation. A retry must fill the same handles with fresh bytes.
 void temporaryVisionWeights(MetalBackend &backend) {
@@ -2012,6 +2014,7 @@ int main(int argc, char **argv) {
       return 0;
     }
     temporaryVisionWeights(backend);
+    packedRows(backend);
     // Delta, sparse attention and the two expert projections share
     // scratch. Even a full-length score tile should fit the same arena.
     {

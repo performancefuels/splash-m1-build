@@ -1,4 +1,5 @@
 #include "model/LatentExpertStore.hpp"
+#include "model/NanoExpertCodec.hpp"
 
 #include "model/SlotRecycler.hpp"
 #include "ops/PagedKv.hpp"
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -68,6 +70,8 @@ struct PlannedSource final {
   uint64_t alignedStart = 0;
   uint64_t inPage = 0;
   uint64_t readLen = 0;
+  const WeightSource *mixed = nullptr;
+  uint64_t mixedOffset = 0;
   AlignedRead ggufW1{};
   AlignedRead ggufW2{};
 };
@@ -110,6 +114,11 @@ PlannedSource planSource(const LatentExpertSource &src) {
 }
 
 uint64_t readExpertIntoSlot(const PlannedSource &src, uint8_t *slotPtr) {
+  if (src.mixed) {
+    src.mixed->readFile(src.mixedOffset, {slotPtr, nano::expertBytes});
+    nano::expandExpert(slotPtr);
+    return nano::expertBytes;
+  }
   if (src.isGguf) {
     thread_local std::vector<uint8_t> raw(kGgufExpertMatrixBytes + 2 * kHostPageBytes);
     src.ggufW1.file->readFile(src.ggufW1.alignedStart, {raw.data(), src.ggufW1.readLen});
@@ -762,6 +771,31 @@ LatentExpertStore::LatentExpertStore(metal::MetalBackend &backend,
     row.reserve(LATENT_EXPERTS);
     for (const auto &src : layer) row.push_back(planSource(src));
     planned.push_back(std::move(row));
+  }
+  if (const char *path = std::getenv("SPLASH_NANO_MIX")) {
+    // Only the 28 ordinary routed layers are eligible. The last layer is
+    // the MTP predictor and always reads the original checkpoint.
+    constexpr uint32_t eligible = 28 * LATENT_EXPERTS, headerBytes = 65536;
+    auto file = std::make_shared<WeightSource>(path);
+    std::array<uint32_t, headerBytes / 4> header;
+    file->readFile(0, {reinterpret_cast<uint8_t *>(header.data()), headerBytes});
+    const uint32_t count = header[1];
+    if (header[0] != 0x314d434e || planned.size() != 29 || !count || count > eligible ||
+        headerBytes + uint64_t{count} * nano::expertBytes != file->bytes())
+      throw std::invalid_argument("invalid Nano mixed sidecar");
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t key = header[2 + i];
+      if (key >= eligible || (i && key <= header[i + 1]))
+        throw std::invalid_argument("invalid Nano expert ordering");
+      auto &src = planned[key / LATENT_EXPERTS][key % LATENT_EXPERTS];
+      if (!src.contiguous) throw std::invalid_argument("mixed Nano requires native expert weights");
+      src.mixed = file.get();
+      src.mixedOffset = headerBytes + uint64_t{i} * nano::expertBytes;
+    }
+    options.checkSources = [original = std::move(options.checkSources), file] {
+      if (original) original();
+      file->checkUnchanged();
+    };
   }
   auto readers = options.readers ? std::move(options.readers) : std::make_shared<SsdReaders>(kSsdReaders);
   const uint32_t prefillLayers = options.prefillLayers ? std::min<uint32_t>(options.prefillLayers, planned.size())

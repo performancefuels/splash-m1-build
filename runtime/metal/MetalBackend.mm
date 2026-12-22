@@ -1590,6 +1590,7 @@ struct MetalBackend::Impl {
     // Allocations hold it weakly: they may outlive the backend.
     std::shared_ptr<Residency> residency;
     __strong id<MTLLibrary> library = nil;
+    __strong id<MTLLibrary> nanoLibrary = nil;
     // Looked up for every dispatch when its command is prepared, which the
     // GPU may be waiting for; a hit allocates nothing. Used only by the
     // submitting thread.
@@ -1705,6 +1706,18 @@ struct MetalBackend::Impl {
 #else
         constexpr bool staged = false;
 #endif
+        // Pipeline creation is serialized here, before dispatching workers.
+        // Keep these experimental functions separate from the release ABI.
+        if (!nanoLibrary && std::ranges::any_of(keys, [](auto k) { return k.name.starts_with("nano_"); })) {
+            static constexpr char shader[] =
+#include "nano_packed.inc"
+            ;
+            MTLCompileOptions *options = [MTLCompileOptions new];
+            options.languageVersion = MTLLanguageVersion4_0;
+            NSError *error = nil;
+            nanoLibrary = [device newLibraryWithSource:@(shader) options:options error:&error];
+            if (!nanoLibrary) throw MetalBackendError("Nano packed shaders: " + errorDescription(error));
+        }
         std::atomic<size_t> claimed{0};
         std::atomic<size_t> *next = &claimed;
         // Each worker creates the next pipeline no other has taken.
@@ -1713,7 +1726,8 @@ struct MetalBackend::Impl {
                 @autoreleasepool {
                     const auto started = AwakeClock::now();
                     try {
-                        created[index].pipeline = createPipeline(device, library, requested[index].name,
+                        const auto name = requested[index].name;
+                        created[index].pipeline = createPipeline(device, name.starts_with("nano_") ? nanoLibrary : library, name,
                                                                  requested[index].constants, staged, capabilities.isApple7Or8());
                     } catch (...) {
                         created[index].failure = std::current_exception();
