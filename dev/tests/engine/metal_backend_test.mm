@@ -3953,6 +3953,65 @@ void hostStepOutlastsTheGpuWaitLimit(const std::string &metallibPath) {
     std::cout << "PASS a host step may outlast Metal's wait limit\n";
 }
 
+// With SPLASH_HOST_STEP_AHEAD=1 the work after an awake step is committed
+// before the step runs, held by a spin of bounded length alone. A step that
+// outlasts it fails its command, for the work after it read what the step had
+// not written: the command's last step, which works on when every buffer of
+// the command has ended, one before another, and one that returned before the
+// command ended. Within the bound that work sees all the step wrote.
+void overtakenHostStepFailsItsCommand(const std::string &metallibPath) {
+    struct Case final {
+        const char *name;
+        uint32_t loads;
+        std::vector<HostStepGpu> gpus;
+    };
+    constexpr uint32_t kOvertaken = 64;
+    for (const Case &test : {Case{"the last step", kOvertaken, {HostStepGpu::Awake}},
+                             Case{"a step before another", kOvertaken, {HostStepGpu::Awake, HostStepGpu::Awake}},
+                             Case{"a step that returned", kOvertaken, {HostStepGpu::Awake, HostStepGpu::Idle}},
+                             Case{"no step", 1u << 26, {HostStepGpu::Awake, HostStepGpu::Awake}}}) {
+        MetalBackend backend(metallibPath);
+        const bool spins = spinCheck(backend, "an overtaken awake host step").value_or(false);
+        if (!BackendInstrumentation::setHostStepAheadLoads(backend, test.loads) || !spins) {
+            std::cout << "SKIP an overtaken host step: no work is committed before its step here\n";
+            return;
+        }
+        MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+        auto *value = static_cast<volatile uint32_t *>(buffer.contents());
+        *value = 0;
+        const uint32_t count = 1, one = 1;
+        const std::vector<ComputeDispatch> dispatches(test.gpus.size() + 1, addition(buffer, count, one));
+        auto returned = std::make_shared<std::promise<void>>();
+        std::future<void> ended = returned->get_future();
+        std::vector<EventStep> steps;
+        for (size_t i = 0; i < test.gpus.size(); ++i) {
+            const bool first = !i, last = i + 1 == test.gpus.size();
+            steps.push_back({static_cast<uint32_t>(i + 1), {}, 0, EventStep::Kind::Host,
+                             [=] {
+                                 if (first) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                                 *value += 1000;
+                                 if (last) returned->set_value();
+                             },
+                             {}, test.gpus[i]});
+        }
+        std::string error;
+        try {
+            (void)backend.submitCommandAsync(Command{dispatches, steps}).wait();
+        } catch (const MetalBackendError &caught) {
+            error = caught.what();
+        }
+        // The steps write the buffer until the last returned.
+        (void)ended.wait_for(std::chrono::seconds(5));
+        const uint32_t whole = static_cast<uint32_t>(1000 * test.gpus.size() + dispatches.size());
+        require(test.loads == kOvertaken
+                    ? error.find("did not wait for host step 1") != std::string::npos && !backend.healthy()
+                    : error.empty() && backend.healthy() && *value == whole,
+                std::string("the GPU overtook ") + test.name + ", and the command said \"" + error + "\", value " +
+                    std::to_string(*value));
+    }
+    std::cout << "PASS a command whose GPU overtook a host step fails\n";
+}
+
 // A backend destroyed while its runner is blocked on a step, plain or awake
 // (the command held on an event past the runner's spin), stops the runner
 // within its stop check: the runner gives the step up without running it and
@@ -4395,6 +4454,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"watchdogFollowsHostSteps", [] { watchdogFollowsHostSteps(metallib); }},
         {"watchdogReportsHostProgress", [] { watchdogReportsHostProgress(metallib); }},
         {"hostStepOutlastsTheGpuWaitLimit", [] { hostStepOutlastsTheGpuWaitLimit(metallib); }},
+        {"overtakenHostStepFailsItsCommand", [] { overtakenHostStepFailsItsCommand(metallib); }},
         {"blockedHostStepRunnerStops", [] { (void)blockedHostStepRunnerStops(metallib); }},
         {"allocationDoesNotRequestResidency", [] { allocationDoesNotRequestResidency(metallib); }},
         {"heartbeatRestsWhileCommandsRun", [] { heartbeatRestsWhileCommandsRun(metallib); }},

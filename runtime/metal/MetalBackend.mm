@@ -906,12 +906,15 @@ struct HostSteps {
     }
     // Fails a command whose GPU went past a step before its release, once
     // every buffer of it ended: the spin that held the work after the step
-    // ran out, and that work read what the step had not written yet.
+    // ran out, and that work read what the step had not written yet. The step
+    // may work on even then (`done` still unset), as nothing else of the
+    // command waits for its last one. Not for a command with a failed buffer,
+    // after which steps are skipped and release nothing.
     void checkSpins() {
         std::lock_guard lock(mutex);
         for (size_t index = 0; index < steps.size() && failure.empty(); ++index) {
             const Step &step = steps[index];
-            if (!step.ahead || !step.done) continue;
+            if (!step.ahead) continue;
             const auto *seen = reinterpret_cast<const uint32_t *>(
                 static_cast<const uint8_t *>(releases.contents) + hostStepSeen(*step.release));
             if (*seen != *step.release)
@@ -1172,7 +1175,7 @@ struct CommandTicket::State {
                 break;
             }
         }
-        if (hostSteps) hostSteps->checkSpins();
+        if (hostSteps && !failed) hostSteps->checkSpins();
         const std::string host = hostSteps ? hostSteps->firstFailure() : std::string();
         if (failed || !host.empty()) {
             std::ostringstream message;
@@ -2402,7 +2405,7 @@ struct MetalBackend::Impl {
                         if (!encoder) failEncoding("unable to create Metal compute encoder");
                         encoderResidency.begin(encoder);
                         if (!lead) return;
-                        encodeSpin(*hostStepSpin, encoder, *lead, kHostStepAheadLoads);
+                        encodeSpin(*hostStepSpin, encoder, *lead, hostStepAheadLoads);
                         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         lead.reset();
                     };
@@ -2727,6 +2730,8 @@ struct MetalBackend::Impl {
     // The spin of awake host steps, once checked (checkHostStepSpin); until
     // then they run as plain ones.
     std::optional<HostStepSpin> hostStepSpin;
+    // kHostStepAheadLoads, but in a test (BackendInstrumentation).
+    uint32_t hostStepAheadLoads = kHostStepAheadLoads;
     // When a command with an awake step checks the spin: the first, or one
     // kHostStepSpinRecheck after a check that decided nothing; never once a
     // check decided.
@@ -3422,6 +3427,11 @@ std::optional<bool> BackendInstrumentation::hostStepSpinDecision(const MetalBack
     if (impl.hostStepSpin) return true;
     if (impl.nextSpinCheck == AwakeClock::time_point::max()) return false;
     return std::nullopt;
+}
+
+bool BackendInstrumentation::setHostStepAheadLoads(MetalBackend &backend, uint32_t loads) {
+    backend.impl_->hostStepAheadLoads = loads;
+    return hostStepsAhead();
 }
 
 void BackendInstrumentation::setResidencyMemoryPressure(MetalBackend &backend, std::optional<bool> pressured) {

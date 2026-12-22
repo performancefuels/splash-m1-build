@@ -88,6 +88,10 @@ public:
   // was seen, false once awake steps were found not to spin, nothing while
   // no check decided (awake steps then run as plain ones).
   [[nodiscard]] static std::optional<bool> hostStepSpinDecision(const MetalBackend &backend);
+  // The most loads the spin makes that holds the work after an awake step
+  // committed before the step ran, so that a test sees the GPU overtake one.
+  // Whether awake steps commit that work so (SPLASH_HOST_STEP_AHEAD=1).
+  static bool setHostStepAheadLoads(MetalBackend &backend, uint32_t loads);
   // Every pipeline the backend creates from now on whose function declares
   // function constant kMoeStagedOnly defines it true: the GGUF expert passes
   // run every tile on the staged tile and none on the column tile
