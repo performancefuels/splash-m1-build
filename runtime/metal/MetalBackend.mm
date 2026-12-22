@@ -172,6 +172,12 @@ constexpr NSUInteger kMaximumCommandBuffers = 512;
 // the M5 Max (0.23-0.71 us a load), longer than nearly every step's work.
 // The spin check bounds its spins by their release (hostStepCheckLoads).
 constexpr uint32_t kHostStepWaitLoads = 1u << 18;
+// The most loads a spin makes that holds the work after its step
+// (HostSteps::Step::ahead): 15 s at the fastest load, as the command fails if
+// one ends without its release (HostSteps::checkSpins). The longest load step
+// seen took 0.2 s, and one of 6 s still ends its command
+// (hostStepOutlastsTheGpuWaitLimit).
+constexpr uint32_t kHostStepAheadLoads = 1u << 26;
 // The fastest load host_step_wait makes: 0.23 us on the M5 Max, 0.226 us on
 // the 20-core M5 Pro, at the high clocks of a GPU busy with other work.
 constexpr std::chrono::nanoseconds kHostStepFastestLoad{220};
@@ -189,9 +195,23 @@ constexpr uint32_t hostStepCheckLoads(std::chrono::milliseconds delay) noexcept 
     return static_cast<uint32_t>(4 * delay / kHostStepFastestLoad);
 }
 // Where in the spin's release buffer (HostStepSpin) host_step_wait writes the
-// release it saw and the loads it made before: a cache line past the counter
-// the CPU raises (word 0).
+// release it saw and the loads it made before: from a cache line past the
+// counter the CPU raises (word 0), in an entry by its release value, so that
+// the spins of a command each leave theirs.
 constexpr NSUInteger kHostStepSeenOffset = 128;
+constexpr uint32_t kHostStepSeenEntries = 1024;
+constexpr NSUInteger hostStepSeen(uint32_t release) noexcept {
+    return kHostStepSeenOffset + release % kHostStepSeenEntries * 2 * sizeof(uint32_t);
+}
+// Whether the work after an awake step is committed before the step ran
+// (SPLASH_HOST_STEP_AHEAD=1, HostStepRunner's comment).
+bool hostStepsAhead() {
+    static const bool ahead = [] {
+        const char *value = std::getenv("SPLASH_HOST_STEP_AHEAD");
+        return value && std::string_view(value) == "1";
+    }();
+    return ahead;
+}
 // The library of host_step_wait, beside the backend's own: built apart, as
 // its compiler may refuse it (Makefile), and loaded only for awake steps.
 constexpr std::string_view kHostStepLibrary = "host-step.metallib";
@@ -811,6 +831,9 @@ struct HostSteps {
         std::optional<uint32_t> release;
         // The last buffer of an earlier step's beside dispatches, if any.
         __weak id<MTLCommandBuffer> besideBefore = nil;
+        // The buffer after the step was committed before it ran: a spin at its
+        // start, which `release` ends, holds its work.
+        bool ahead = false;
     };
     __strong id<MTLSharedEvent> readyEvent = nil;
     // The last buffer of beside dispatches handed on (the encoder's alone).
@@ -839,6 +862,9 @@ struct HostSteps {
     std::mutex commitMutex;
     std::deque<std::pair<uint64_t, id<MTLCommandBuffer>>> held;
     uint64_t returnedSteps = 0;
+    // The steps that return before the buffer now encoded is committed: all
+    // so far, but those whose spin holds the buffer itself (Step::ahead).
+    uint64_t gate = 0;
 
     // Commits `buffer` once the command's first `after` steps returned, and
     // after every buffer handed here before it.
@@ -877,6 +903,20 @@ struct HostSteps {
         std::lock_guard lock(mutex);
         step.pickup = pickup;
         step.done = done;
+    }
+    // Fails a command whose GPU went past a step before its release, once
+    // every buffer of it ended: the spin that held the work after the step
+    // ran out, and that work read what the step had not written yet.
+    void checkSpins() {
+        std::lock_guard lock(mutex);
+        for (size_t index = 0; index < steps.size() && failure.empty(); ++index) {
+            const Step &step = steps[index];
+            if (!step.ahead || !step.done) continue;
+            const auto *seen = reinterpret_cast<const uint32_t *>(
+                static_cast<const uint8_t *>(releases.contents) + hostStepSeen(*step.release));
+            if (*seen != *step.release)
+                failure = "the GPU did not wait for host step " + std::to_string(index + 1);
+        }
     }
     // Hands each step that ran its round trip, once every buffer of the
     // command completed.
@@ -1059,7 +1099,7 @@ private:
 
 // The GPU's spin through awake host steps: host_step_wait, and the buffer it
 // looks at, whose counter (word 0) the runner raises past each awake step and
-// where the spin writes the last release it saw (kHostStepSeenOffset).
+// where each spin writes the release it saw (hostStepSeen).
 struct HostStepSpin {
     __strong id<MTLComputePipelineState> pipeline = nil;
     __strong id<MTLBuffer> releases = nil;
@@ -1132,6 +1172,7 @@ struct CommandTicket::State {
                 break;
             }
         }
+        if (hostSteps) hostSteps->checkSpins();
         const std::string host = hostSteps ? hostSteps->firstFailure() : std::string();
         if (failed || !host.empty()) {
             std::ostringstream message;
@@ -1982,9 +2023,13 @@ struct MetalBackend::Impl {
     }
 
     // The buffers a host step adds after the one it ends: its beside
-    // dispatches', its awake spin's, and the one after it.
+    // dispatches', its awake spin's, and the one after it, the release value
+    // of the spin that starts that one, if one does, and the steps that return
+    // before the first two are committed (HostSteps::gate).
     struct HostStepJoin {
         __strong id<MTLCommandBuffer> beside = nil, awake = nil, next = nil;
+        std::optional<uint32_t> lead;
+        uint64_t gate = 0;
     };
 
     // Ends `command` with host step `step` (EventStep::Kind::Host) of a
@@ -2017,10 +2062,20 @@ struct MetalBackend::Impl {
     // that work waited for earlier beside dispatches, held it up to its bound
     // (100 ms). An awake step spins only once the spin was seen to end at its
     // release (checkHostStepSpin).
+    // With SPLASH_HOST_STEP_AHEAD=1 the buffer after an awake step is
+    // committed before the step runs, and the spin is its first dispatch,
+    // which the others of its encoder follow: the work starts some 7 us after
+    // the release, against 0.11-0.13 ms alone and 0.31-0.41 ms in a served
+    // decode step (M2 Max). It reads what the step wrote: the buffer's start
+    // drops the GPU's stale lines, and nothing of it reads the step's buffers
+    // before the release (726,400 rounds in which the buffer before it read
+    // the same table, 16 KiB to 8 MiB of payload and dispatch sizes: none
+    // stale). The buffer waits for the step's signal, as the awake one does.
+    // A spin that ran out its bound fails the command (HostSteps::checkSpins).
     template <class Fail>
     id<MTLCommandBuffer> encodeHostStep(id<MTLCommandBuffer> command, std::vector<id<MTLCommandBuffer>> &leading,
                                         std::shared_ptr<HostSteps> &steps, uint64_t sequence, const EventStep &step,
-                                        HostStepJoin &join, Fail &&failEncoding) {
+                                        HostStepJoin &join, std::optional<uint32_t> &lead, Fail &&failEncoding) {
         if (!steps) {
             steps = std::make_shared<HostSteps>();
             steps->backend = asyncState;
@@ -2037,55 +2092,63 @@ struct MetalBackend::Impl {
             if (!made.beside) failEncoding("unable to create Metal command buffer");
         }
         std::optional<uint32_t> released;
-        if (step.gpu == HostStepGpu::Awake && hostStepSpin) {
+        const bool awake = step.gpu == HostStepGpu::Awake && hostStepSpin, ahead = awake && hostStepsAhead();
+        if (awake && !ahead) {
             made.awake = [queue commandBuffer];
             if (!made.awake) failEncoding("unable to create Metal command buffer");
             [made.awake encodeWaitForEvent:steps->readyEvent value:ready];
-            released = encodeSpin(*hostStepSpin, made.awake, kHostStepWaitLoads, failEncoding);
+            id<MTLComputeCommandEncoder> encoder = [made.awake computeCommandEncoder];
+            if (!encoder) failEncoding("unable to create Metal compute encoder");
+            released = ++hostStepSpin->sequence;
+            encodeSpin(*hostStepSpin, encoder, *released, kHostStepWaitLoads);
+            [encoder endEncoding];
         }
         made.next = [queue commandBuffer];
         if (!made.next) failEncoding("unable to create Metal command buffer");
-        steps->steps.push_back(
-            {ready, step.work, step.timed, step.then, command, made.next, 0.0, 0.0, released, steps->lastBeside});
+        if (ahead) {
+            [made.next encodeWaitForEvent:steps->readyEvent value:ready];
+            released = made.lead = ++hostStepSpin->sequence;
+        }
+        steps->steps.push_back({ready, step.work, step.timed, step.then, command, made.next, 0.0, 0.0, released,
+                                steps->lastBeside, ahead});
         if (made.beside) steps->lastBeside = made.beside;
         // `leading` holds the buffers handed on, nothing failing in between.
         leading.push_back(command);
-        steps->commitAfter(command, ready - 1);
+        made.gate = steps->gate;
+        steps->commitAfter(command, made.gate);
+        if (!ahead) steps->gate = ready;
         hostStepRunner->add(steps, steps->steps.back());
         join = made;
-        return made.beside ? made.beside : joinHostStep(join, leading, *steps);
+        return made.beside ? made.beside : joinHostStep(join, leading, *steps, lead);
     }
 
     // Commits the buffers of a host step's beside dispatches and of its
     // awake spin, if any, after the buffer before the step, and returns the
-    // buffer after the step (encodeHostStep).
+    // buffer after the step (encodeHostStep), whose encoder starts with the
+    // spin of `lead`, if any.
     id<MTLCommandBuffer> joinHostStep(HostStepJoin &join, std::vector<id<MTLCommandBuffer>> &leading,
-                                      HostSteps &steps) {
+                                      HostSteps &steps, std::optional<uint32_t> &lead) {
         for (id<MTLCommandBuffer> buffer : {join.beside, join.awake}) {
             if (!buffer) continue;
             leading.push_back(buffer);
-            steps.commitAfter(buffer, steps.steps.size() - 1);
+            steps.commitAfter(buffer, join.gate);
         }
         id<MTLCommandBuffer> next = join.next;
+        lead = join.lead;
         join = {};
         return next;
     }
 
-    // Encodes into `buffer` one host_step_wait thread, which spins until the
-    // release counter reaches the spin's next release value, at most `loads`
-    // loads, and returns that value.
-    template <class Fail>
-    static uint32_t encodeSpin(HostStepSpin &spin, id<MTLCommandBuffer> buffer, uint32_t loads, Fail &&fail) {
-        id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
-        if (!encoder) fail("unable to create Metal compute encoder");
-        const uint32_t release[2] = {++spin.sequence, loads};
+    // Encodes one host_step_wait thread, which spins until the release counter
+    // reaches `value`, at most `loads` loads.
+    static void encodeSpin(const HostStepSpin &spin, id<MTLComputeCommandEncoder> encoder, uint32_t value,
+                           uint32_t loads) {
+        const uint32_t release[2] = {value, loads};
         [encoder setComputePipelineState:spin.pipeline];
         [encoder setBuffer:spin.releases offset:0 atIndex:0];
         [encoder setBytes:release length:sizeof(release) atIndex:1];
-        [encoder setBuffer:spin.releases offset:kHostStepSeenOffset atIndex:2];
+        [encoder setBuffer:spin.releases offset:hostStepSeen(value) atIndex:2];
         [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-        [encoder endEncoding];
-        return release[0];
     }
 
     // How a check of the spin ended (checkHostStepSpin): a spin ended at its
@@ -2098,12 +2161,16 @@ struct MetalBackend::Impl {
         const auto fail = [](std::string message) { throw MetalBackendError(std::move(message)); };
         id<MTLCommandQueue> checkQueue = [device newCommandQueue];
         if (!checkQueue) fail("unable to create Metal command queue");
-        const auto *seen = reinterpret_cast<const uint32_t *>(
-            static_cast<const uint8_t *>(spin.releases.contents) + kHostStepSeenOffset);
         for (const auto delay : kHostStepCheckDelays) {
             id<MTLCommandBuffer> buffer = [checkQueue commandBuffer];
             if (!buffer) fail("unable to create Metal command buffer");
-            const uint32_t value = encodeSpin(spin, buffer, hostStepCheckLoads(delay), fail);
+            id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
+            if (!encoder) fail("unable to create Metal compute encoder");
+            const uint32_t value = ++spin.sequence;
+            const auto *seen = reinterpret_cast<const uint32_t *>(
+                static_cast<const uint8_t *>(spin.releases.contents) + hostStepSeen(value));
+            encodeSpin(spin, encoder, value, hostStepCheckLoads(delay));
+            [encoder endEncoding];
             [buffer commit];
             std::this_thread::sleep_for(delay);
             const double released = awakeSeconds();
@@ -2196,8 +2263,8 @@ struct MetalBackend::Impl {
         if (!hostStepWait) hostStepWait = newPipeline(loadLibrary(device, hostStepLibraryPath), "host_step_wait");
         HostStepSpin spin;
         spin.pipeline = hostStepWait;
-        spin.releases = newBuffer(kHostStepSeenOffset + 2 * sizeof(uint32_t), BufferStorage::Shared,
-                                  @"host-step releases");
+        spin.releases = newBuffer(kHostStepSeenOffset + kHostStepSeenEntries * 2 * sizeof(uint32_t),
+                                  BufferStorage::Shared, @"host-step releases");
         std::memset(spin.releases.contents, 0, spin.releases.length);
         return spin;
     }
@@ -2297,12 +2364,28 @@ struct MetalBackend::Impl {
                 }
                 ticketState->wallStart = wallStart;
                 // Commits a buffer whose encoding ended, once every host step
-                // before it returned (HostSteps).
+                // before it returned but those it waits for itself
+                // (HostSteps::gate).
                 const auto commitEncoded = [&](id<MTLCommandBuffer> buffer) {
                     if (const std::shared_ptr<HostSteps> &steps = ticketState->hostSteps)
-                        steps->commitAfter(buffer, steps->steps.size());
+                        steps->commitAfter(buffer, steps->gate);
                     else
                         [buffer commit];
+                };
+                // The buffer encoded next starts with no spin: it goes once
+                // every host step so far returned.
+                const auto holdNext = [&] {
+                    if (const std::shared_ptr<HostSteps> &steps = ticketState->hostSteps)
+                        steps->gate = steps->steps.size();
+                };
+                // Hands `command` on, its encoding ended, and opens the buffer
+                // after it.
+                const auto split = [&] {
+                    leading.push_back(command);
+                    commitEncoded(command);
+                    holdNext();
+                    command = [queue commandBuffer];
+                    if (!command) failEncoding("unable to create Metal command buffer");
                 };
                 // Encodes a part's dispatches, which index `tables`, and the
                 // event steps between them into `command` and the buffers the
@@ -2311,6 +2394,23 @@ struct MetalBackend::Impl {
                                         std::span<const PreparedTable> tables,
                                         std::span<const EventStep> events) {
                     id<MTLComputeCommandEncoder> encoder = nil;
+                    EncoderResidency encoderResidency(encoderStamps, tables);
+                    // The spin that starts the buffer now encoded (HostStepJoin).
+                    std::optional<uint32_t> lead;
+                    const auto begin = [&] {
+                        encoder = [command computeCommandEncoder];
+                        if (!encoder) failEncoding("unable to create Metal compute encoder");
+                        encoderResidency.begin(encoder);
+                        if (!lead) return;
+                        encodeSpin(*hostStepSpin, encoder, *lead, kHostStepAheadLoads);
+                        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        lead.reset();
+                    };
+                    const auto end = [&] {
+                        if (lead && !encoder) begin();
+                        if (encoder) [encoder endEncoding];
+                        encoder = nil;
+                    };
                     // Encodes the event steps that follow the first `encoded`
                     // dispatches, after the join of a host step whose beside
                     // dispatches end there.
@@ -2319,21 +2419,15 @@ struct MetalBackend::Impl {
                     HostStepJoin join;
                     const auto encodeSteps = [&](size_t encoded) {
                         if (joinAt && joinAt == encoded) {
-                            if (encoder) {
-                                [encoder endEncoding];
-                                encoder = nil;
-                            }
-                            command = joinHostStep(join, leading, *ticketState->hostSteps);
+                            end();
+                            command = joinHostStep(join, leading, *ticketState->hostSteps, lead);
                             joinAt = 0;
                         }
                         for (; step != events.end() && step->before == encoded; ++step) {
-                            if (encoder) {
-                                [encoder endEncoding];
-                                encoder = nil;
-                            }
+                            end();
                             if (step->kind == EventStep::Kind::Host) {
                                 command = encodeHostStep(command, leading, ticketState->hostSteps,
-                                                         ticketState->sequence, *step, join, failEncoding);
+                                                         ticketState->sequence, *step, join, lead, failEncoding);
                                 if (step->beside) joinAt = encoded + step->beside;
                                 continue;
                             }
@@ -2341,17 +2435,16 @@ struct MetalBackend::Impl {
                                 // Committed after the host steps before it returned, as every
                                 // buffer of a command with host steps is (HostSteps::commitAfter):
                                 // its work may read what a step's load wrote.
-                                leading.push_back(command);
-                                commitEncoded(command);
-                                command = [queue commandBuffer];
-                                if (!command) {
-                                    failEncoding("unable to create Metal command buffer");
-                                }
+                                split();
                                 continue;
                             }
                             id<MTLSharedEvent> event =
                                 (__bridge id<MTLSharedEvent>)step->event.nativeHandle();
                             if (step->kind == EventStep::Kind::Wait) {
+                                // An encoder after the wait would follow no spin of the buffer's: with one, a
+                                // buffer of its own takes the wait.
+                                if (const auto &steps = ticketState->hostSteps; steps && steps->gate < steps->steps.size())
+                                    split();
                                 [command encodeWaitForEvent:event value:step->value];
                                 continue;
                             }
@@ -2367,30 +2460,18 @@ struct MetalBackend::Impl {
                                 if (ended.status == MTLCommandBufferStatusError)
                                     signaled.signal(value);
                             }];
-                            leading.push_back(command);
-                            commitEncoded(command);
-                            command = [queue commandBuffer];
-                            if (!command) {
-                                failEncoding("unable to create Metal command buffer");
-                            }
+                            split();
                         }
                     };
                     // Indexed by argument table entry. The ticket and the dispatches
                     // keep the buffers alive.
                     __unsafe_unretained id<MTLBuffer> buffers[kBufferArgumentEntries];
                     NSUInteger offsets[kBufferArgumentEntries];
-                    EncoderResidency encoderResidency(encoderStamps, tables);
                     for (size_t index = 0; index < dispatches.size(); ++index) {
                         encodeSteps(index);
                         const PreparedDispatch &item = dispatches[index];
                         const ComputeDispatch &dispatch = *item.source;
-                        if (!encoder) {
-                            encoder = [command computeCommandEncoder];
-                            if (!encoder) {
-                                failEncoding("unable to create Metal compute encoder");
-                            }
-                            encoderResidency.begin(encoder);
-                        }
+                        if (!encoder) begin();
                         [encoder setComputePipelineState:item.pipeline];
                         for (const BufferBinding &binding : dispatch.buffers) {
                             const MetalBuffer::Impl &buffer = *binding.buffer.impl_;
@@ -2435,7 +2516,7 @@ struct MetalBackend::Impl {
                         }
                     }
                     encodeSteps(dispatches.size());
-                    if (encoder) [encoder endEncoding];
+                    end();
                 };
                 encode(dispatches, tables, events);
                 size_t dispatchCount = dispatches.size();
@@ -2447,6 +2528,7 @@ struct MetalBackend::Impl {
                     if (ahead) {
                         leading.push_back(command);
                         commitEncoded(command);
+                        holdNext();
                     }
                     // A second part that cannot be built, or that is refused
                     // as a command is before any of it is encoded, leaves the
@@ -2539,6 +2621,7 @@ struct MetalBackend::Impl {
                         // Counted before it can run, so that the heartbeat never misses it.
                         if (asyncState->tracksSubmission)
                             asyncState->tailsInFlight.fetch_add(1, std::memory_order_release);
+                        holdNext();
                         try {
                             commitEncoded(command);
                         } catch (...) {

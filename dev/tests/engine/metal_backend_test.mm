@@ -2403,8 +2403,11 @@ std::optional<bool> spinCheck(MetalBackend &backend, std::string_view test) {
 }
 
 // Whether awake host steps spin on this GPU: Apple7/8 run them as plain
-// ones, unchecked (checkHostStepSpin).
-bool spinsOnThisGpu(const MetalBackend &backend) { return backend.capabilities().appleGpuFamily >= 9; }
+// ones, unchecked (checkHostStepSpin), but with SPLASH_HOST_STEP_SPIN=1.
+bool spinsOnThisGpu(const MetalBackend &backend) {
+    const char *forced = std::getenv("SPLASH_HOST_STEP_SPIN");
+    return backend.capabilities().appleGpuFamily >= 9 || (forced && std::string_view(forced) == "1");
+}
 
 // How long the GPU work after a host step may take to start: the spin's bound
 // (60 ms or more) is far above both, and a GPU idle through the step only wakes
