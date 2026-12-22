@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -26,6 +27,17 @@ bool isScan(bool isPrefill, uint32_t rows) {
 
 constexpr uint64_t kHostPageBytes = 16384;
 constexpr uint32_t kInvalidSlot = UINT32_MAX;
+// The readers a decode step's guesses are read on at once (SPLASH_NANO_AHEAD_READERS). Two experts at once take the
+// drive's full speed or nearly; more would share it and all end late, where these end in order, the likeliest first,
+// and those left when the layer asks are dropped.
+uint32_t guessReaders() noexcept {
+  static const uint32_t count = [] {
+    const char *text = std::getenv("SPLASH_NANO_AHEAD_READERS");
+    const long value = text ? std::strtol(text, nullptr, 10) : 2;
+    return static_cast<uint32_t>(std::clamp<long>(value, 1, kSsdReaders));
+  }();
+  return count;
+}
 constexpr uint64_t kGgufMxfp4BlockBytes = 17u;
 constexpr uint64_t kGgufExpertBlocks = LATENT_W1_SCALES_BYTES; // 4096 * (768/32) = 768 * (4096/32) = 98,304
 constexpr uint64_t kGgufExpertMatrixBytes = kGgufExpertBlocks * kGgufMxfp4BlockBytes;
@@ -280,6 +292,9 @@ struct LatentExpertStore::Impl final {
   // Prepared by load() and launched on `then` once the next GPU buffer is committed.
   AheadState pendingAhead;
   AheadState activeAhead;
+  // A decode step's guesses its layer did not need and that were being read as it ran: they end beside the step, and
+  // the next load publishes them. An item with no layer was the step's own.
+  AheadState draining;
 
   mutable std::mutex statsMutex;
   ExpertStoreStats published;
@@ -434,7 +449,10 @@ struct LatentExpertStore::Impl final {
     uses[useIdx].readBytes += movedAhead;
   }
 
-  void stopAheadLocked() { retireAheadBatchLocked(false); }
+  void stopAheadLocked() {
+    retireAheadBatchLocked(false);
+    endDrainingLocked(false);
+  }
 
   void publishStatsLocked() {
     ExpertStoreStats s;
@@ -509,29 +527,42 @@ struct LatentExpertStore::Impl final {
     recycler.free(it.slot);
   }
 
-  // Ends a decode step's read ahead, which its layer halted: waits for the reads taken before, publishes them, and
-  // reads a needed one that failed once more, now for the step.
-  void settleGuessesLocked(const ExpertMask &needed) {
-    readers->stop(*activeAhead.batch);
-    const auto batch = std::move(activeAhead.batch);
-    const auto items = std::move(activeAhead.items);
-    activeAhead = {};
-    validateBatchLocked(items);
-    std::vector<PendingRead> again;
-    uint64_t completed = 0;
+  // Ends the reads of `draining`, and keeps what they read if `publish`.
+  void endDrainingLocked(bool publish) {
+    if (!draining.batch) return;
+    readers->stop(*draining.batch);
+    const auto batch = std::move(draining.batch);
+    const auto items = std::move(draining.items);
+    draining = {};
+    std::vector<PendingRead> rest;
     for (size_t i = 0; i < items.size(); ++i) {
-      const PendingRead &it = items[i];
-      if (!batch->failed(i)) {
-        writeSlotTableLocked(it.layer, it.expert, encodedSlotLocked(it.slot));
-        ++completed;
-      } else if (needed[it.expert >> 6] >> (it.expert & 63u) & 1) {
-        again.push_back(it);
-      } else {
-        writeSlotTableLocked(it.layer, it.expert, kInvalidSlot);
-        dropAheadLocked(it);
-      }
+      if (items[i].layer == UINT32_MAX) continue;
+      if (publish && !batch->failed(i)) rest.push_back(items[i]);
+      else dropAheadLocked(items[i]);
     }
-    uint64_t moved = aheadReadBytes[1].exchange(0, std::memory_order_relaxed);
+    if (!rest.empty()) validateBatchLocked(rest);
+    for (const PendingRead &it : rest) writeSlotTableLocked(it.layer, it.expert, encodedSlotLocked(it.slot));
+    const uint64_t moved = aheadReadBytes[1].exchange(0, std::memory_order_relaxed);
+    const std::lock_guard sl(statsMutex);
+    uses[1].readAhead += rest.size();
+    uses[1].readBytes += moved;
+  }
+
+  // Takes from a decode step's read ahead, which its layer halted, the experts the step needs: waits for those alone,
+  // and reads one that failed once more, now for the step. The others go on beside it (`draining`).
+  void settleGuessesLocked(const ExpertMask &needed) {
+    draining = std::move(activeAhead);
+    activeAhead = {};
+    std::vector<PendingRead> mine, again;
+    for (size_t i = 0; i < draining.items.size(); ++i) {
+      PendingRead &it = draining.items[i];
+      if (!(needed[it.expert >> 6] >> (it.expert & 63u) & 1)) continue;
+      while (!draining.batch->ended(i)) std::this_thread::yield();
+      mine.push_back(it);
+      if (draining.batch->failed(i)) again.push_back(it);
+      it.layer = UINT32_MAX;
+    }
+    if (!mine.empty()) validateBatchLocked(mine);
     if (!again.empty()) {
       std::atomic<uint64_t> bytes{0};
       const auto retry = readers->runBatch(again.size(), [&](size_t i) {
@@ -539,12 +570,15 @@ struct LatentExpertStore::Impl final {
                         std::memory_order_relaxed);
       });
       totalReadBytes.fetch_add(bytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
-      moved += bytes.load(std::memory_order_relaxed);
+      {
+        const std::lock_guard sl(statsMutex);
+        uses[1].readBytes += bytes.load(std::memory_order_relaxed);
+      }
       validateBatchLocked(again, retry->failure());
     }
+    for (const PendingRead &it : mine) writeSlotTableLocked(it.layer, it.expert, encodedSlotLocked(it.slot));
     const std::lock_guard sl(statsMutex);
-    uses[1].readAhead += completed;
-    uses[1].readBytes += moved;
+    uses[1].readAhead += mine.size();
   }
 
   // Plans the read ahead of the layer whose routes `guess` holds, best first for each row: every row's best, then every
@@ -588,6 +622,7 @@ struct LatentExpertStore::Impl final {
     // Drop any stale pending ahead that was never started.
     for (const auto &it : pendingAhead.items) dropAheadLocked(it);
     pendingAhead = {};
+    endDrainingLocked(true);
 
     // Finish matching prefill prefetch or cleanly stop mismatched prefetch.
     const bool atLayer = activeAhead.batch && activeAhead.layer == layer;
@@ -770,7 +805,7 @@ struct LatentExpertStore::Impl final {
           totalReadBytes.fetch_add(bytes, std::memory_order_relaxed);
           aheadReadBytes[useIdx].fetch_add(bytes, std::memory_order_relaxed);
         },
-        readers->readers());
+        activeAhead.usePrefill ? readers->readers() : std::min(readers->readers(), guessReaders()));
   }
 
   uint64_t shrinkToLocked(uint32_t targetChunks) {
