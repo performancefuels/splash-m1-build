@@ -2600,6 +2600,26 @@ struct NemoChonk::Impl final {
       if (layer.ffn && layer.ffn->shortcut && layer.ffn->shortcut->weights.stream) {
         const auto &ffn = *layer.ffn;
         const auto &rw = ffn.shortcut->weights;
+        // Guesses for the next two routed layers from here, and for the next one once this layer's mixer has written.
+        const Shortcut *next[2] = {};
+        uint32_t guesses = 0;
+        const bool foretells = !isPrefillStep && totalRows <= ops::HybridText::guessRows;
+        if (foretells && (ops::HybridText::routesFile() || ops::HybridText::aheadPerRow()))
+          for (size_t later = layerIdx + 1, found = 0; later < weights.layers.size() && found < 2; ++later) {
+            const auto &f = weights.layers[later].ffn;
+            if (f && f->shortcut && f->shortcut->weights.stream) next[found++] = &*f->shortcut;
+          }
+        ops::LatentGuess ahead{};
+        if (next[0] && ops::HybridText::aheadPerRow())
+          ahead = text.foretell(graph, next[0]->reader, next[0]->weights, totalRows);
+        if (ops::HybridText::routesFile()) {
+          for (uint32_t k = 0; k < 2; ++k)
+            if (next[k]) {
+              text.guess(graph, k, next[k]->reader, next[k]->weights, totalRows);
+              guesses |= 1u << k;
+            }
+          if (next[0] && layer.mixer) guesses |= 4u;
+        }
         // Shortcut MoE reads the pre-mixer residual, so routing runs first and
         // SSD expert loads overlap with this layer's mixer and shared FFN.
         text.routedPrepare(graph, rw, totalRows);
@@ -2612,9 +2632,11 @@ struct NemoChonk::Impl final {
                                runMixer(m);
                              }
                              if (!inputReady) emitRead(ffn.reader, text.input);
+                             if (guesses & 4u) text.guess(graph, 2, next[0]->reader, next[0]->weights, totalRows);
                              text.dense(graph, ffn.up, ffn.down, totalRows);
-                           });
+                           }, ahead);
         text.routedExecute(graph, rw, totalRows);
+        if (ops::HybridText::routesFile()) text.recordRoutes(graph, rw.streamLayer, totalRows, guesses);
         pendingWriter = &ffn.writer;
         continue;
       }

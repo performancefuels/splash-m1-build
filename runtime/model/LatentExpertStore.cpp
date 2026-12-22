@@ -503,27 +503,108 @@ struct LatentExpertStore::Impl final {
     scanned = false;
   }
 
+  // Drops item `it` of a read ahead that never ran: its slot is free again.
+  void dropAheadLocked(const PendingRead &it) {
+    if (owners[it.slot].layer == it.layer && owners[it.slot].expert == it.expert) clearOwnerOnlyLocked(it.slot);
+    recycler.free(it.slot);
+  }
+
+  // Ends a decode step's read ahead, which its layer halted: waits for the reads taken before, publishes them, and
+  // reads a needed one that failed once more, now for the step.
+  void settleGuessesLocked(const ExpertMask &needed) {
+    readers->stop(*activeAhead.batch);
+    const auto batch = std::move(activeAhead.batch);
+    const auto items = std::move(activeAhead.items);
+    activeAhead = {};
+    validateBatchLocked(items);
+    std::vector<PendingRead> again;
+    uint64_t completed = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+      const PendingRead &it = items[i];
+      if (!batch->failed(i)) {
+        writeSlotTableLocked(it.layer, it.expert, encodedSlotLocked(it.slot));
+        ++completed;
+      } else if (needed[it.expert >> 6] >> (it.expert & 63u) & 1) {
+        again.push_back(it);
+      } else {
+        writeSlotTableLocked(it.layer, it.expert, kInvalidSlot);
+        dropAheadLocked(it);
+      }
+    }
+    uint64_t moved = aheadReadBytes[1].exchange(0, std::memory_order_relaxed);
+    if (!again.empty()) {
+      std::atomic<uint64_t> bytes{0};
+      const auto retry = readers->runBatch(again.size(), [&](size_t i) {
+        bytes.fetch_add(readExpertIntoSlot(layers[again[i].layer][again[i].expert], slotPointerLocked(again[i].slot)),
+                        std::memory_order_relaxed);
+      });
+      totalReadBytes.fetch_add(bytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      moved += bytes.load(std::memory_order_relaxed);
+      validateBatchLocked(again, retry->failure());
+    }
+    const std::lock_guard sl(statsMutex);
+    uses[1].readAhead += completed;
+    uses[1].readBytes += moved;
+  }
+
+  // Plans the read ahead of the layer whose routes `guess` holds, best first for each row: every row's best, then every
+  // row's second, and so on, since its layer may ask before the last is read.
+  void planGuessesLocked(const ops::LatentGuess &guess, uint32_t rows, uint64_t thisLoad) {
+    const auto *ids = static_cast<const uint32_t *>(guess.routes.contents());
+    const uint32_t perRow = std::min<uint32_t>(guess.perRow, LATENT_ROUTES);
+    std::array<uint32_t, ops::kLatentGuessRows * LATENT_ROUTES> wanted;
+    uint32_t count = 0;
+    for (uint32_t rank = 0; rank < perRow; ++rank)
+      for (uint32_t row = 0; row < rows; ++row) {
+        const uint32_t e = ids[row * LATENT_ROUTES + rank];
+        if (e >= LATENT_EXPERTS) continue;
+        // A resident one stays for its layer: no guess may take its slot.
+        if (const auto slot = recycler.find(expertKey(guess.layer, e))) recycler.touch(*slot, thisLoad, true);
+        else wanted[count++] = e;
+      }
+    std::vector<PendingRead> items;
+    items.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint64_t key = expertKey(guess.layer, wanted[i]);
+      if (recycler.find(key)) continue;
+      const uint32_t slot = recycler.guess(key, thisLoad);
+      clearOwnerLocked(slot);
+      setOwnerLocked(slot, guess.layer, wanted[i]);
+      items.push_back({guess.layer, wanted[i], slot});
+    }
+    if (items.empty()) return;
+    pendingAhead.layer = guess.layer;
+    pendingAhead.items = std::move(items);
+    pendingAhead.usePrefill = false;
+  }
+
   void load(uint32_t layer, uint32_t rows, bool isPrefill, const metal::MetalBuffer &routesBuf,
-            const metal::MetalBuffer &tileDescsBuf) {
+            const metal::MetalBuffer &tileDescsBuf, const ops::LatentGuess &guess) {
     const std::lock_guard lock(mutex);
     if (failed) throw std::runtime_error("latent expert store failed: " + failure);
     if (released) throw std::logic_error("latent expert load while store is released");
 
     const size_t useIdx = isPrefill ? 0 : 1;
     // Drop any stale pending ahead that was never started.
-    for (const auto &it : pendingAhead.items) {
-      if (owners[it.slot].layer == it.layer && owners[it.slot].expert == it.expert) clearOwnerOnlyLocked(it.slot);
-      recycler.free(it.slot);
-    }
+    for (const auto &it : pendingAhead.items) dropAheadLocked(it);
     pendingAhead = {};
 
     // Finish matching prefill prefetch or cleanly stop mismatched prefetch.
-    const bool matchingAhead = activeAhead.batch && activeAhead.layer == layer && isPrefill;
+    const bool atLayer = activeAhead.batch && activeAhead.layer == layer;
+    const bool matchingAhead = atLayer && isPrefill && activeAhead.usePrefill;
+    const bool guessed = atLayer && !isPrefill && !activeAhead.usePrefill;
     ExpertMask prefetchedMask{};
-    if (matchingAhead) {
-      for (const auto &it : activeAhead.items) prefetchedMask[it.expert >> 6] |= (uint64_t{1} << (it.expert & 63u));
+    if (guessed) {
+      // The step's own reads come first now: guesses no reader took yet are dropped, and the needed ones among them
+      // are read as any other missing expert.
+      readers->halt(*activeAhead.batch);
+      const size_t taken = activeAhead.batch->taken();
+      for (size_t i = taken; i < activeAhead.items.size(); ++i) dropAheadLocked(activeAhead.items[i]);
+      activeAhead.items.resize(std::min(taken, activeAhead.items.size()));
     }
-    retireAheadBatchLocked(matchingAhead);
+    if (matchingAhead || guessed)
+      for (const auto &it : activeAhead.items) prefetchedMask[it.expert >> 6] |= (uint64_t{1} << (it.expert & 63u));
+    if (!guessed) retireAheadBatchLocked(matchingAhead);
 
     const bool large = isPrefill && rows >= prefillAheadMinRows;
     if (scanned && !large) finishScanLocked();
@@ -559,6 +640,9 @@ struct LatentExpertStore::Impl final {
     uint32_t prefetchedHits = 0;
     auto &missingExperts = scratchMissing;
     missingExperts.clear();
+    // Guesses still being read keep their slots through this load, needed or not.
+    if (guessed)
+      for (const auto &it : activeAhead.items) recycler.touch(it.slot, thisLoad, true);
 
     // Pass 1: pin all currently resident hits so evictions in Pass 2 never touch them.
     for (uint32_t word = 0; word < needed.size(); ++word) {
@@ -609,6 +693,7 @@ struct LatentExpertStore::Impl final {
         writeSlotTableLocked(req.layer, req.expert, encodedSlotLocked(req.slot));
       }
     }
+    if (guessed) settleGuessesLocked(needed);
 
     {
       const std::lock_guard sl(statsMutex);
@@ -657,6 +742,8 @@ struct LatentExpertStore::Impl final {
         pendingAhead.usePrefill = isPrefill;
       }
     }
+    if (!isPrefill && guess.perRow && rows <= ops::kLatentGuessRows && guess.layer < numLayers && guess.layer != layer)
+      planGuessesLocked(guess, rows, thisLoad);
     publishStatsLocked();
   }
 
@@ -813,8 +900,11 @@ LatentExpertStore::~LatentExpertStore() = default;
 
 void LatentExpertStore::addLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, bool isPrefill,
                                 const metal::MetalBuffer &routes, const metal::MetalBuffer &tileDescs,
-                                const std::function<void()> &beside) const {
+                                const std::function<void()> &beside, const ops::LatentGuess &guess) const {
   if (layer >= impl_->numLayers) throw std::out_of_range("latent expert store layer out of range");
+  if (guess.perRow && !isPrefill && rows <= ops::kLatentGuessRows &&
+      guess.routes.sizeBytes() < uint64_t{rows} * LATENT_ROUTES * 4)
+    throw std::invalid_argument("a route guess holds fewer rows than its step");
   const size_t useIdx = isPrefill ? 0 : 1;
   const metal::HostStepGpu gpu = isScan(isPrefill, rows) ? metal::HostStepGpu::Idle : metal::HostStepGpu::Awake;
   auto timed = [impl = impl_, useIdx](const metal::HostStepTiming &t) {
@@ -833,8 +923,8 @@ void LatentExpertStore::addLoad(metal::CommandGraph &graph, uint32_t layer, uint
     for (uint32_t c = 0; c < impl_->liveChunkCount; ++c) writes.push_back(impl_->chunks[c]);
   }
   graph.host(
-      [impl = impl_, layer, rows, isPrefill, routes, tileDescs] {
-        impl->load(layer, rows, isPrefill, routes, tileDescs);
+      [impl = impl_, layer, rows, isPrefill, routes, tileDescs, guess] {
+        impl->load(layer, rows, isPrefill, routes, tileDescs, guess);
       },
       std::move(timed), gpu, std::move(then), beside, std::move(writes));
 }

@@ -77,6 +77,13 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   expanded_ = backend.view(delta.packed, 0, uint64_t{DenseLinear::paddedRows(rows)} * 12288 * 2);
   latent_ = matrix(LATENT_WIDTH);
   logits_ = bytes(rows * LATENT_EXPERTS * 4);
+  if (routesFile() || aheadPerRow()) {
+    static_assert(guessRows == kLatentGuessRows);
+    guessNorm_ = bytes(uint64_t{WIDE_WIDTH} * DenseLinear::paddedRows(guessRows) * 2);
+    guessLogits_ = bytes(uint64_t{guessCount} * guessRows * LATENT_EXPERTS * 4);
+    guessRoutes_ = bytes(uint64_t{guessRows} * LATENT_ROUTES * 4);
+    guessScales_ = bytes(uint64_t{guessRows} * LATENT_ROUTES * 4);
+  }
   routes_ = bytes(rows * LATENT_ROUTES * 4);
   grouped_ = bytes(uint64_t{rows} * LATENT_ROUTES * 4);
   tileDescs_ = bytes((2 + uint64_t{rows} * LATENT_ROUTES / 4 + LATENT_EXPERTS) * 16);
@@ -475,6 +482,53 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
   }
 }
 
+const char *HybridText::routesFile() noexcept {
+  static const char *const path = std::getenv("SPLASH_NANO_ROUTES");
+  return path;
+}
+
+uint32_t HybridText::aheadPerRow() noexcept {
+  static const uint32_t count = [] {
+    const char *text = std::getenv("SPLASH_NANO_AHEAD");
+    const long value = text ? std::strtol(text, nullptr, 10) : 0;
+    return static_cast<uint32_t>(std::clamp<long>(value, 0, LATENT_ROUTES));
+  }();
+  return count;
+}
+
+LatentGuess HybridText::foretell(CommandGraph &graph, const WideReader &reader, const LatentWeights &w,
+                                 uint32_t rows) const {
+  if (!guessRoutes_ || !rows || rows > guessRows) throw std::invalid_argument("invalid route guess");
+  read(graph, reader, guessNorm_, rows);
+  project(graph, w.gate, guessNorm_, guessLogits_, rows, true);
+  graph.add("latent_routes", {guessLogits_, w.bias, guessRoutes_, guessScales_}, {rows, 1, 1}, {32, 1, 1});
+  return {guessRoutes_, w.streamLayer, aheadPerRow()};
+}
+
+void HybridText::guess(CommandGraph &graph, uint32_t which, const WideReader &reader, const LatentWeights &w,
+                       uint32_t rows) const {
+  if (!routesFile() || which >= guessCount || !rows || rows > guessRows) throw std::invalid_argument("invalid route guess");
+  constexpr uint64_t bytes = uint64_t{guessRows} * LATENT_EXPERTS * 4;
+  read(graph, reader, guessNorm_, rows);
+  project(graph, w.gate, guessNorm_, backend_.view(guessLogits_, which * bytes, bytes), rows, true);
+}
+
+// A visit: layer, rows, bits of the guesses made, then rows * LATENT_ROUTES experts, and for each guess its rows'
+// LATENT_EXPERTS router logits, without the router's bias.
+void HybridText::recordRoutes(CommandGraph &graph, uint32_t layer, uint32_t rows, uint32_t guesses) const {
+  graph.host([layer, rows, guesses, ids = routes_, logits = guessLogits_] {
+    static std::ofstream file(routesFile(), std::ios::binary | std::ios::app);
+    const uint32_t header[] = {layer, rows, guesses};
+    file.write(reinterpret_cast<const char *>(header), sizeof(header));
+    file.write(static_cast<const char *>(ids.contents()), uint64_t{rows} * LATENT_ROUTES * 4);
+    for (uint32_t g = 0; g < guessCount; ++g)
+      if (guesses >> g & 1)
+        file.write(static_cast<const char *>(logits.contents()) + uint64_t{g} * guessRows * LATENT_EXPERTS * 4,
+                   uint64_t{rows} * LATENT_EXPERTS * 4);
+    if (!file.flush()) throw std::runtime_error("writing SPLASH_NANO_ROUTES");
+  });
+}
+
 void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
   const uint32_t count = rows * LATENT_ROUTES;
   const bool mma = backend_.capabilities().isApple7Or8();
@@ -847,6 +901,7 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
       dense(graph, w.up, w.down, rows);
     });
     routedExecute(graph, w.routed, rows);
+    if (routesFile()) recordRoutes(graph, w.routed.streamLayer, rows, 0);
   } else {
     norm(w.attentionNorm, input);
     attention(graph, w.attention, cache, lanes, SparsePass::Prediction);

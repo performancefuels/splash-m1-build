@@ -57,6 +57,10 @@ public:
   // load's. Throws std::runtime_error when every slot holds a key the load
   // uses.
   [[nodiscard]] uint32_t claim(uint64_t key, uint64_t load, bool chunk);
+  // As claim() for a key that load `load` guesses a later load will use. Until it is used the guess is in neither T1
+  // nor T2: its first touch that is no scan's enters it as a claim then would have, and an unused guess that no load
+  // under way holds is the first slot recycled, without a ghost.
+  [[nodiscard]] uint32_t guess(uint64_t key, uint64_t load);
   // `slot` holds no key (a failed load claimed it): the first claimed.
   void free(uint32_t slot);
   // Every slot free, and no ghost.
@@ -82,7 +86,7 @@ public:
   [[nodiscard]] uint32_t ghosts() const noexcept { return recentGhosts_.count + frequentGhosts_.count; }
 
 private:
-  enum List : uint8_t { Free, Recent, Frequent };
+  enum List : uint8_t { Free, Recent, Frequent, Guessed };
   // A flat map from keys to values below UINT32_MAX: open addressing with
   // linear probing over at least twice as many buckets as it holds keys at
   // most (reserve), deletion by backward shift.
@@ -121,7 +125,9 @@ private:
     void replace(Order &order, uint32_t at, uint32_t by) noexcept;
   };
 
-  [[nodiscard]] Order &slots(List list) noexcept { return list == Recent ? recent_ : frequent_; }
+  [[nodiscard]] Order &slots(List list) noexcept {
+    return list == Recent ? recent_ : list == Frequent ? frequent_ : guesses_;
+  }
   [[nodiscard]] Order &ghosts(List list) noexcept { return list == Recent ? recentGhosts_ : frequentGhosts_; }
   void unlink(uint32_t slot);
   void append(uint32_t slot, List list);
@@ -132,6 +138,12 @@ private:
   // key T2 gave up claims it): its key becomes a ghost, unless a scan brought
   // it.
   [[nodiscard]] uint32_t replace(uint64_t load, bool frequentGhost);
+  // The slot a missing key that is no ghost takes: free, an unused guess's, or as ARC recycles one.
+  [[nodiscard]] uint32_t vacate(uint64_t load);
+  // An unused guess the load does not hold, recycled; none if there is none.
+  [[nodiscard]] uint32_t dropGuess(uint64_t load);
+  // The list that gave a key up lately grows its share.
+  void adapt(List gaveUp);
   // `slot` leaves its list and gives its key up, as a ghost or not.
   void evict(uint32_t slot, bool ghost);
   void addGhost(uint64_t key, List list);
@@ -143,10 +155,12 @@ private:
   void keepGhosts(uint32_t slots);
 
   std::vector<uint8_t> list_, scan_;
+  // Of a guess, the list that had given its key up when it was made.
+  std::vector<uint8_t> gaveUp_;
   Links links_;
   std::vector<uint32_t> free_;
   std::vector<uint64_t> key_, lastLoad_;
-  Order recent_, frequent_;
+  Order recent_, frequent_, guesses_;
   KeyIndex slotOf_;
   // The ghosts: each a key of B1 or B2 (ghostList_) in a list of its own, at
   // most as many as the slots; the unused ones are freeGhosts_.

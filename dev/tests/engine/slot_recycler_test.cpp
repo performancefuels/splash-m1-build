@@ -405,6 +405,68 @@ void claimsAllocateNothing() {
   require(slots.ghostHits() > 0, "the loads hit no ghost");
 }
 
+void aRightGuessIsOneUse() {
+  // Keys 1 and 2 are frequent. Key 3 comes by a guess and is then used once, key 4 by an ordinary miss after it: the
+  // next miss recycles key 3, the older of the two used once, as if no guess had been made.
+  SlotRecycler slots(4);
+  for (const uint64_t key : {1, 2}) slots.touch(slots.claim(key, 1, false), 2, false);
+  const uint32_t guessed = slots.guess(3, 3);
+  require(slots.find(3) == guessed && slots.pinned(guessed, 3), "a guess does not hold its key or pin its slot");
+  slots.touch(guessed, 4, false);
+  static_cast<void>(slots.claim(4, 5, false));
+  require(slots.claim(5, 6, false) == guessed, "a guess used once outlived a key used once after it");
+  require(slots.find(1) && slots.find(2) && slots.find(4), "a guess used once displaced another key");
+}
+
+void aWrongGuessGoesFirst() {
+  SlotRecycler slots(5);
+  for (uint64_t key = 1; key <= 3; ++key) static_cast<void>(slots.claim(key, 1, false));
+  slots.touch(*slots.find(1), 2, false);
+  const uint32_t first = slots.guess(8, 3), second = slots.guess(9, 3);
+  rejects([&] {
+    SlotRecycler all(1);
+    static_cast<void>(all.guess(1, 1));
+    static_cast<void>(all.claim(2, 1, false));
+  }, "fewer slots", "a load recycled its own guess");
+  require(slots.guess(10, 4) == first, "a new guess did not take the oldest unused one's slot");
+  require(slots.claim(4, 5, false) == second && slots.claim(5, 5, false) == first, "a miss spared an unused guess");
+  for (uint64_t key = 1; key <= 5; ++key) require(slots.find(key).has_value(), "an unused guess displaced a used key");
+}
+
+void aGuessedGhostReturns() {
+  SlotRecycler slots(2);
+  slots.touch(slots.claim(1, 1, false), 2, false);
+  static_cast<void>(slots.claim(2, 3, false));
+  static_cast<void>(slots.claim(3, 4, false));
+  require(!slots.find(2) && slots.ghosts() == 1, "the test's key is no ghost");
+  const uint32_t slot = slots.guess(2, 5);
+  require(slots.ghostHits() == 0, "a guess counted as a use of the key");
+  slots.touch(slot, 6, false);
+  require(slots.ghostHits() == 1, "a guessed key given up lately did not return as one");
+}
+
+void guessesKeepTheBounds() {
+  // Loads over far more keys than slots, a third of them guessed before, most guesses wrong, with resizes between.
+  SlotRecycler slots(60);
+  uint64_t state = 7;
+  const auto random = [&](uint64_t below) { return (state = state * 6364136223846793005ull + 1442695040888963407ull, (state >> 33) % below); };
+  for (uint64_t load = 1; load < 20000; ++load) {
+    std::set<uint64_t> keys;
+    while (keys.size() < 9) keys.insert(random(4) ? random(40) : 100 + random(200));
+    for (const uint64_t key : keys)
+      if (const auto slot = slots.find(key)) slots.touch(*slot, load, false);
+    for (const uint64_t key : keys)
+      if (!slots.find(key)) static_cast<void>(slots.claim(key, load, false));
+    for (const uint64_t key : keys) require(slots.find(key) && slots.pinned(*slots.find(key), load), "a load lost its key");
+    for (int n = 0; n < 6; ++n)
+      if (const uint64_t key = random(3) ? 100 + random(200) : random(40); !slots.find(key))
+        static_cast<void>(slots.guess(key, load));
+    require(slots.ghosts() <= slots.size(), "more ghosts than slots");
+    if (load % 500 == 0) slots.resize(load % 1000 ? 40 : 60);
+    if (load % 700 == 0) slots.compact(slots.size() - 5, [](uint32_t) {}, [](uint32_t, uint32_t) {});
+  }
+}
+
 } // namespace
 
 int main() {
@@ -422,6 +484,10 @@ int main() {
     aScanSparesTheFrequent();
     aRoutedCoreOutlivesMoreLanes();
     claimsAllocateNothing();
+    aRightGuessIsOneUse();
+    aWrongGuessGoesFirst();
+    aGuessedGhostReturns();
+    guessesKeepTheBounds();
   } catch (const std::exception &error) {
     std::cerr << "slot_recycler_test: FAIL: " << error.what() << '\n';
     return 1;

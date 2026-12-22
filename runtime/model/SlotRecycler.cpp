@@ -103,7 +103,7 @@ void SlotRecycler::prepend(uint32_t slot, List list) {
 }
 
 uint32_t SlotRecycler::oldest(List list, uint64_t load) const {
-  uint32_t slot = list == Recent ? recent_.head : frequent_.head;
+  uint32_t slot = list == Recent ? recent_.head : list == Frequent ? frequent_.head : guesses_.head;
   while (slot != kNone && lastLoad_[slot] == load) slot = links_.next[slot];
   return slot;
 }
@@ -184,9 +184,30 @@ void SlotRecycler::touch(uint32_t slot, uint64_t load, bool chunk) {
   lastLoad_[slot] = load;
   // A scan moves nothing; another use makes a key of T1 frequent.
   if (chunk) return;
+  const bool guessed = list_[slot] == Guessed;
   unlink(slot);
   scan_[slot] = 0;
+  if (guessed && gaveUp_[slot] == Free) {
+    // Its first use: |T1| + |B1| stays within the slots, as a claim keeps it.
+    if (recentGhosts_.count && recent_.count + recentGhosts_.count >= size()) dropGhost(recentGhosts_.head);
+    append(slot, Recent);
+    return;
+  }
+  if (guessed) adapt(List(gaveUp_[slot]));
   append(slot, Frequent);
+}
+
+void SlotRecycler::adapt(List gaveUp) {
+  const Order &mine = ghosts(gaveUp), &other = ghosts(gaveUp == Recent ? Frequent : Recent);
+  const uint64_t step = std::max<uint64_t>(1, other.count / std::max(1u, mine.count));
+  target_ = gaveUp == Recent ? std::min<uint64_t>(size(), target_ + step) : target_ > step ? target_ - step : 0;
+  ++ghostHits_;
+}
+
+uint32_t SlotRecycler::dropGuess(uint64_t load) {
+  const uint32_t slot = oldest(Guessed, load);
+  if (slot != kNone) evict(slot, false);
+  return slot;
 }
 
 void SlotRecycler::keepScan(uint32_t slot) {
@@ -197,50 +218,50 @@ void SlotRecycler::keepScan(uint32_t slot) {
   append(slot, Recent);
 }
 
-uint32_t SlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
-  const uint64_t slots = size();
-  const uint32_t ghost = ghostOf_.find(key);
-  const List gaveUp = ghost == KeyIndex::kAbsent ? Free : List(ghostList_[ghost]);
-  const auto take = [&](bool frequentGhost) {
-    if (free_.empty()) return replace(load, frequentGhost);
+uint32_t SlotRecycler::vacate(uint64_t load) {
+  if (!free_.empty()) {
     const uint32_t slot = free_.back();
     free_.pop_back();
     return slot;
-  };
+  }
+  if (const uint32_t slot = dropGuess(load); slot != kNone) return slot;
+  const uint64_t slots = size(), recent = recent_.count + recentGhosts_.count;
+  const uint64_t all = recent + frequent_.count + frequentGhosts_.count + guesses_.count;
+  if (recent >= slots) {
+    if (recent_.count < slots && recentGhosts_.count) {
+      dropGhost(recentGhosts_.head);
+      return replace(load, false);
+    }
+    // T1 holds every slot: its oldest goes without a ghost.
+    const uint32_t slot = oldest(Recent, load);
+    if (slot == kNone) throw std::runtime_error("a slot recycler holds fewer slots than one load's keys");
+    evict(slot, false);
+    return slot;
+  }
+  if (all >= 2 * slots && frequentGhosts_.count) dropGhost(frequentGhosts_.head);
+  return replace(load, false);
+}
+
+uint32_t SlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
+  const uint32_t ghost = ghostOf_.find(key);
+  const List gaveUp = ghost == KeyIndex::kAbsent ? Free : List(ghostList_[ghost]);
   uint32_t slot = kNone;
   bool frequent = false;
   if (!chunk && gaveUp != Free) {
     // The list that gave the key up lately grows its share; then the key
     // stops being a ghost before a slot is recycled, which may add one.
-    const Order &mine = ghosts(gaveUp), &other = ghosts(gaveUp == Recent ? Frequent : Recent);
-    const uint64_t step = std::max<uint64_t>(1, other.count / mine.count);
-    target_ = gaveUp == Recent ? std::min<uint64_t>(slots, target_ + step) : target_ > step ? target_ - step : 0;
-    ++ghostHits_;
+    adapt(gaveUp);
     dropGhost(ghost);
-    slot = take(gaveUp == Frequent);
+    if (!free_.empty()) {
+      slot = free_.back();
+      free_.pop_back();
+    } else if (slot = dropGuess(load); slot == kNone) {
+      slot = replace(load, gaveUp == Frequent);
+    }
     frequent = true;
   } else {
     if (gaveUp != Free) dropGhost(ghost);
-    if (free_.empty()) {
-      const uint64_t recent = recent_.count + recentGhosts_.count;
-      const uint64_t all = recent + frequent_.count + frequentGhosts_.count;
-      if (recent >= slots) {
-        if (recent_.count < slots && recentGhosts_.count) {
-          dropGhost(recentGhosts_.head);
-          slot = replace(load, false);
-        } else {
-          // T1 holds every slot: its oldest goes without a ghost.
-          slot = oldest(Recent, load);
-          if (slot == kNone) throw std::runtime_error("a slot recycler holds fewer slots than one load's keys");
-          evict(slot, false);
-        }
-      } else {
-        if (all >= 2 * slots && frequentGhosts_.count) dropGhost(frequentGhosts_.head);
-        slot = replace(load, false);
-      }
-    } else {
-      slot = take(false);
-    }
+    slot = vacate(load);
   }
   key_[slot] = key;
   lastLoad_[slot] = load;
@@ -249,6 +270,20 @@ uint32_t SlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
   if (frequent) append(slot, Frequent);
   else if (chunk) prepend(slot, Recent);
   else append(slot, Recent);
+  return slot;
+}
+
+uint32_t SlotRecycler::guess(uint64_t key, uint64_t load) {
+  const uint32_t ghost = ghostOf_.find(key);
+  const List gaveUp = ghost == KeyIndex::kAbsent ? Free : List(ghostList_[ghost]);
+  if (gaveUp != Free) dropGhost(ghost);
+  const uint32_t slot = vacate(load);
+  key_[slot] = key;
+  lastLoad_[slot] = load;
+  scan_[slot] = 0;
+  gaveUp_[slot] = gaveUp;
+  slotOf_.insert(key, slot);
+  append(slot, Guessed);
   return slot;
 }
 
@@ -263,7 +298,7 @@ void SlotRecycler::free(uint32_t slot) {
 }
 
 void SlotRecycler::reset() {
-  recent_ = frequent_ = {};
+  recent_ = frequent_ = guesses_ = {};
   slotOf_.clear();
   forgetGhosts();
   target_ = 0;
@@ -286,6 +321,7 @@ void SlotRecycler::resize(uint32_t slots) {
   }
   list_.resize(slots, Free);
   scan_.resize(slots, 0);
+  gaveUp_.resize(slots, Free);
   links_.previous.resize(slots);
   links_.next.resize(slots);
   key_.resize(slots);
@@ -314,7 +350,8 @@ void SlotRecycler::compact(uint32_t slots, const std::function<void(uint32_t)> &
   // past them takes a key less to move.
   while (past > free_.size()) {
     const bool fromRecent = recent_.count > target_;
-    uint32_t slot = fromRecent ? recent_.head : frequent_.head;
+    uint32_t slot = guesses_.head;
+    if (slot == kNone) slot = fromRecent ? recent_.head : frequent_.head;
     if (slot == kNone) slot = fromRecent ? frequent_.head : recent_.head;
     evict(slot, false);
     lastLoad_[slot] = 0;
@@ -336,6 +373,7 @@ void SlotRecycler::compact(uint32_t slots, const std::function<void(uint32_t)> &
     lastLoad_[to] = lastLoad_[from];
     scan_[to] = scan_[from];
     scan_[from] = 0;
+    gaveUp_[to] = gaveUp_[from];
     slotOf_.erase(key_[to]);
     slotOf_.insert(key_[to], to);
     moved(from, to);

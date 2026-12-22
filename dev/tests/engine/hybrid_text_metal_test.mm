@@ -1540,6 +1540,51 @@ void streamedExperts(MetalBackend &backend) {
           "store restore stats mismatch");
   runStreamed(0, 4, false, wBase.bias, refL0R4, "post-restore layer-0 reload parity failed");
 
+  // E2. A decode step's read ahead. Both layers route alike here, so layer 0's own routes are a perfect guess of layer
+  // 1's; the other guess names experts no row routes and ids past the last. The step's output may not tell them apart.
+  {
+    const MetalBuffer wrong =
+        backend.allocateBuffer(4 * LATENT_ROUTES * 4, splash::metal::BufferStorage::Shared, "wrong route guess");
+    auto runGuessed = [&](const MetalBuffer &guess, uint32_t perRow, const char *label) {
+      splash::ops::LatentWeights w0 = wBase, w1 = wBase;
+      w0.stream = w1.stream = &store;
+      w0.streamLayer = 0;
+      w1.streamLayer = 1;
+      std::memcpy(ht.shortcut.contents(), inShortcut.contents(), uint64_t{4} * WIDE_WIDTH * 2u);
+      std::memcpy(ht.input.contents(), inDense.contents(), uint64_t{4} * WIDE_WIDTH * 2u);
+      CommandGraph g;
+      ht.routedPrepare(g, w0, 4);
+      store.addLoad(g, 0, 4, false, ht.routesBuffer(), ht.tileDescsBuffer(), [&] { ht.dense(g, denseUp, denseDown, 4); },
+                    {guess, 1, perRow});
+      ht.routedExecute(g, w0, 4);
+      ht.routedPrepare(g, w1, 4);
+      store.addLoad(g, 1, 4, false, ht.routesBuffer(), ht.tileDescsBuffer(), [&] { ht.dense(g, denseUp, denseDown, 4); });
+      ht.routedExecute(g, w1, 4);
+      static_cast<void>(backend.submitCommandAsync(g.command()).wait());
+      require(!std::memcmp(refL1R4.data(), ht.update.contents(), refL1R4.size() * 2u), label);
+    };
+    const auto fresh = [&] {
+      store.release();
+      require(store.restore(splash::metal::admittedWithin), "the store did not come back");
+    };
+    fresh();
+    auto before = store.stats().uses[1];
+    runGuessed(ht.routesBuffer(), LATENT_ROUTES, "a guessed layer's output differs from resident");
+    auto after = store.stats().uses[1];
+    require(after.prefetched > before.prefetched && after.readAhead > before.readAhead, "a right guess read nothing ahead");
+    const uint64_t demanded = after.read - before.read;
+    for (uint32_t i = 0; i < 4 * LATENT_ROUTES; ++i)
+      static_cast<uint32_t *>(wrong.contents())[i] = i % 3 ? (static_cast<const uint32_t *>(ht.routesBuffer().contents())[i] + 200) % LATENT_EXPERTS : LATENT_EXPERTS + i;
+    for (int round = 0; round < 20; ++round) {
+      fresh();
+      before = store.stats().uses[1];
+      runGuessed(wrong, LATENT_ROUTES, "a wrongly guessed layer's output differs from resident");
+      after = store.stats().uses[1];
+      require(after.read - before.read == demanded, "a wrong guess changed what the layers miss");
+    }
+    fresh();
+  }
+
   // F. GGUF GGML_TYPE_MXFP4 packing + LatentExpertStore GGUF streaming parity.
   {
     auto packGgmlMxfp4 = [](const std::vector<uint8_t> &codes, const std::vector<uint8_t> &scales) {
