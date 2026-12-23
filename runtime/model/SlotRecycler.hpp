@@ -41,6 +41,11 @@ class SlotRecycler final {
 public:
   // `slots` slots, every one free.
   explicit SlotRecycler(uint32_t slots);
+  // Evict resident keys by `worth(key)` (lowest first) instead of ARC.
+  void rankBy(std::function<float(uint64_t)> worth) {
+    worth_ = std::move(worth);
+    rankedFor_ = UINT64_MAX;
+  }
 
   // The slot that holds `key`, if any.
   [[nodiscard]] std::optional<uint32_t> find(uint64_t key) const noexcept;
@@ -138,6 +143,8 @@ private:
   // key T2 gave up claims it): its key becomes a ghost, unless a scan brought
   // it.
   [[nodiscard]] uint32_t replace(uint64_t load, bool frequentGhost);
+  // Lowest-worth unpinned resident slot under `worth_`.
+  [[nodiscard]] uint32_t leastWorth(uint64_t load);
   // The slot a missing key that is no ghost takes: free, an unused guess's, or as ARC recycles one.
   [[nodiscard]] uint32_t vacate(uint64_t load);
   // An unused guess the load does not hold, recycled; none if there is none.
@@ -173,6 +180,9 @@ private:
   // T1's target size.
   uint64_t target_ = 0;
   uint64_t ghostHits_ = 0;
+  std::function<float(uint64_t)> worth_;
+  std::vector<std::pair<float, uint32_t>> ranked_;
+  uint64_t rankedFor_ = UINT64_MAX;
 };
 
 } // namespace splash::model

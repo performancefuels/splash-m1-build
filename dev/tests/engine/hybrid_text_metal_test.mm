@@ -1363,6 +1363,18 @@ void streamedExperts(MetalBackend &backend) {
                             &owner->tensors[u * 4 + 3]};
     }
   }
+  const auto makeSources = [&](uint32_t count) {
+    std::vector<std::vector<splash::model::LatentExpertSource>> sources(count);
+    for (uint32_t l = 0; l < count; ++l) {
+      sources[l].resize(LATENT_EXPERTS);
+      for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
+        const uint32_t u = (e + l) % kUnique;
+        sources[l][e] = {&owner->tensors[u * 4 + 0], &owner->tensors[u * 4 + 1], &owner->tensors[u * 4 + 2],
+                         &owner->tensors[u * 4 + 3]};
+      }
+    }
+    return sources;
+  };
 
   auto fillBf = [&](const MetalBuffer &buf, float scale = 1.0F / 16.0F) {
     auto *p = bits(buf);
@@ -1400,6 +1412,7 @@ void streamedExperts(MetalBackend &backend) {
   std::vector<uint16_t> refL1R4(4u * WIDE_WIDTH);
   std::vector<uint16_t> refL1R131All(131u * WIDE_WIDTH);
   std::vector<uint16_t> refL1R256(256u * WIDE_WIDTH);
+  std::vector<uint16_t> refL2R4(4u * WIDE_WIDTH);
 
   // Compute resident references first and release the 1.6 GiB resident expert buffers before creating the store.
   {
@@ -1439,6 +1452,8 @@ void streamedExperts(MetalBackend &backend) {
     runResident(4, wBase.bias, refL1R4);
     runResident(131, biasAll, refL1R131All);
     runResident(256, wBase.bias, refL1R256);
+    populateLayer(2);
+    runResident(4, wBase.bias, refL2R4);
   }
 
   // Create store with 512-slot floor + 2 elastic chunks of 8 slots (528 slots total, ~1.65 GiB).
@@ -1583,6 +1598,158 @@ void streamedExperts(MetalBackend &backend) {
       require(after.read - before.read == demanded, "a wrong guess changed what the layers miss");
     }
     fresh();
+  }
+
+  // One routed layer of `rows` in workspace `tx` from `from`; whether it computed `expected`.
+  const auto sameOn = [&](const splash::ops::HybridText &tx, splash::model::LatentExpertStore &from, uint32_t layer,
+                          uint32_t rows, bool isPrefill, const MetalBuffer &biasBuf,
+                          const std::vector<uint16_t> &expected) {
+    splash::ops::LatentWeights w = wBase;
+    w.bias = biasBuf;
+    w.stream = &from;
+    w.streamLayer = layer;
+    std::memcpy(tx.shortcut.contents(), inShortcut.contents(), uint64_t{rows} * WIDE_WIDTH * 2u);
+    std::memcpy(tx.input.contents(), inDense.contents(), uint64_t{rows} * WIDE_WIDTH * 2u);
+    CommandGraph g;
+    tx.routedPrepare(g, w, rows);
+    from.addLoad(g, layer, rows, isPrefill, tx.routesBuffer(), tx.tileDescsBuffer(),
+                 [&] { tx.dense(g, denseUp, denseDown, rows); });
+    tx.routedExecute(g, w, rows);
+    static_cast<void>(backend.submitCommandAsync(g.command()).wait());
+    return !std::memcmp(expected.data(), tx.update.contents(), expected.size() * 2u);
+  };
+
+  // E3. The lent workspace (SPLASH_NANO_LEND). While experts hold the lent chunk they lie over the prompt workspace's
+  // guard rows, and a picture takes the chunk back with no prompt between. Zeroed again, a prompt's tiled projections
+  // compute as resident; and the elastic slots, all of them, are what a picture's loan releases.
+  {
+    constexpr uint32_t kLent = 40, kElastic = 16;
+    const uint64_t fixedBytes = floorBytes + uint64_t{kLent} * LATENT_EXPERT_SLOT_STRIDE;
+    splash::model::LatentExpertStoreOptions lOpts;
+    lOpts.floorBytes = fixedBytes;
+    lOpts.memoryBytes = fixedBytes + uint64_t{kElastic} * LATENT_EXPERT_SLOT_STRIDE;
+    lOpts.elasticChunkBytes = 8ull * LATENT_EXPERT_SLOT_STRIDE;
+    lOpts.prefillLayers = kLayers;
+    lOpts.lend = true;
+    lOpts.lendBytes = uint64_t{kLent} * LATENT_EXPERT_SLOT_STRIDE;
+    lOpts.readers = std::make_shared<splash::model::SsdReaders>(8);
+    splash::model::LatentExpertStore lent(backend, makeSources(kLayers), owner, std::move(lOpts));
+    require(lent.stats().floorBytes == fixedBytes && lent.stats().slots == 512,
+            "the lent chunk was not taken out of the floor asked for");
+    const auto allocated = backend.memoryStats().allocatedBytes;
+    std::vector<MetalBuffer> borrowed;
+    const splash::ops::HybridText prompt(backend, kCapRows, 64, [&](uint64_t bytes) {
+      auto view = lent.borrow(bytes);
+      if (view) borrowed.push_back(view);
+      return view;
+    });
+    require(backend.memoryStats().allocatedBytes - allocated < (8ull << 20), "the prompt workspace was not borrowed");
+    const auto grow = [&] {
+      require(bool(lent.growTowardCap(splash::metal::admittedWithin)) &&
+                  bool(lent.growTowardCap(splash::metal::admittedWithin)),
+              "the lending store did not grow");
+    };
+    // What experts leave all over the lent chunk once it is the prompt's again: not-a-number patterns among them.
+    const auto poison = [&] {
+      for (const auto &view : borrowed) std::fill_n(bits(view), view.sizeBytes() / 2, uint16_t{0x7fc0});
+    };
+    grow();
+    require(!lent.lending() && lent.stats().slots == 512, "elastic slots are live beside a prompt's lent chunk");
+    lent.lend(true);
+    require(lent.lending() && lent.stats().slots == 512 + kLent + kElastic, "lending did not add every slot");
+    require(sameOn(ht, lent, 0, 4, false, wBase.bias, refL0R4), "a lending store's layer differs from resident");
+    require(sameOn(ht, lent, 1, 131, true, biasAll, refL1R131All), "a full lending store's layer differs from resident");
+    require(lent.releaseToFloor() == uint64_t{kElastic} * LATENT_EXPERT_SLOT_STRIDE,
+            "a picture's loan did not release every elastic slot");
+    require(!lent.lending() && lent.stats().slots == 512, "a picture's loan left the lent chunk with the experts");
+    require(sameOn(ht, lent, 0, 4, false, wBase.bias, refL0R4), "a compacted store's layer differs from resident");
+    poison();
+    // On Apple7/8 the tiled kernels keep a padding row's values to itself; the guard rows are zeroed all the same.
+    std::cout << "stale guard rows " << (sameOn(prompt, lent, 0, 131, true, wBase.bias, refL0R131) ? "do not reach" : "reach")
+              << " a tiled prompt chunk here\n";
+    prompt.zeroGuardRows();
+    require(sameOn(prompt, lent, 0, 131, true, wBase.bias, refL0R131), "a prompt after a picture differs from resident");
+    grow();
+    lent.lend(true);
+    require(sameOn(ht, lent, 1, 4, false, wBase.bias, refL1R4), "a regrown lending store's layer differs from resident");
+    lent.lend(false);
+    require(!lent.lending() && lent.stats().slots == 512, "the lent chunk did not come back for a prompt");
+    poison();
+    prompt.zeroGuardRows();
+    require(sameOn(prompt, lent, 1, 256, true, wBase.bias, refL1R256), "a prompt after writing differs from resident");
+    require(sameOn(prompt, lent, 0, 4, false, wBase.bias, refL0R4), "a compacted store's layer differs from resident");
+  }
+
+  // E4. Three layers of a decode step, each guessing the next and the one after (all route alike here, so the guesses
+  // are right), unsplit and split (SPLASH_NANO_SPLIT=1), cold, warm, and with part of a layer resident: bit for bit.
+  {
+    constexpr uint32_t kThree = 3;
+    splash::model::LatentExpertStoreOptions tOpts;
+    tOpts.floorBytes = tOpts.memoryBytes = splash::model::LatentExpertStore::minimumBytes(kThree);
+    tOpts.prefillLayers = kThree;
+    tOpts.readers = std::make_shared<splash::model::SsdReaders>(8);
+    splash::model::LatentExpertStore three(backend, makeSources(kThree), owner, std::move(tOpts));
+    const MetalBuffer same =
+        backend.allocateBuffer(4 * LATENT_ROUTES * 4, splash::metal::BufferStorage::Shared, "route guess");
+    const auto chain = [&](bool guessed, bool split, const char *label) {
+      std::array<splash::ops::LatentWeights, kThree> w;
+      for (uint32_t l = 0; l < kThree; ++l) {
+        w[l] = wBase;
+        w[l].stream = &three;
+        w[l].streamLayer = l;
+      }
+      std::memcpy(ht.shortcut.contents(), inShortcut.contents(), uint64_t{4} * WIDE_WIDTH * 2u);
+      std::memcpy(ht.input.contents(), inDense.contents(), uint64_t{4} * WIDE_WIDTH * 2u);
+      CommandGraph g;
+      for (uint32_t l = 0; l < kThree; ++l) {
+        splash::ops::LatentGuess guess{};
+        if (guessed && l + 1 < kThree) {
+          guess = {same, l + 1, LATENT_ROUTES};
+          if (l + 2 < kThree) {
+            guess.routes2 = same;
+            guess.layer2 = l + 2;
+            guess.perRow2 = LATENT_ROUTES;
+          }
+        }
+        ht.routedPrepare(g, w[l], 4);
+        if (split) {
+          three.addSplitLoad(
+              g, l, 4, ht.tileDescsBuffer(), ht.hitTileDescsBuffer(), ht.missTileDescsBuffer(),
+              [&] { ht.dense(g, denseUp, denseDown, 4); },
+              [&, l] { ht.routedExecuteDescs(g, w[l], 4, ht.hitTileDescsBuffer()); }, guess);
+          ht.routedExecuteDescs(g, w[l], 4, ht.missTileDescsBuffer());
+          ht.routedCombine(g, w[l], 4);
+        } else {
+          three.addLoad(g, l, 4, false, ht.routesBuffer(), ht.tileDescsBuffer(),
+                        [&] { ht.dense(g, denseUp, denseDown, 4); }, guess);
+          ht.routedExecute(g, w[l], 4);
+        }
+      }
+      static_cast<void>(backend.submitCommandAsync(g.command()).wait());
+      require(!std::memcmp(refL2R4.data(), ht.update.contents(), refL2R4.size() * 2u), label);
+    };
+    const auto cold = [&] {
+      three.release();
+      require(three.restore(splash::metal::admittedWithin), "the three-layer store did not come back");
+    };
+    chain(false, false, "three streamed layers differ from resident");
+    std::memcpy(same.contents(), ht.routesBuffer().contents(), 4 * LATENT_ROUTES * 4);
+    const bool splits = splash::ops::HybridText::splitEnabled();
+    for (int round = 0; round < 10; ++round) {
+      cold();
+      chain(true, false, "three guessed layers differ from resident");
+      chain(true, false, "three guessed layers, warm, differ from resident");
+      if (!splits) continue;
+      cold();
+      chain(true, true, "three split guessed layers differ from resident");
+      chain(true, true, "three split guessed layers, warm, differ from resident");
+      cold();
+      require(sameOn(ht, three, 0, 1, false, wBase.bias, refL0R1), "a single row of layer 0 differs from resident");
+      chain((round & 1) != 0, true, "three split layers, one partly resident, differ from resident");
+    }
+    const auto use = three.stats().uses[1];
+    std::cout << "three layers: " << use.prefetched << " of " << use.read << " absent experts came by guess"
+              << (splits ? ", split" : "") << "\n";
   }
 
   // F. GGUF GGML_TYPE_MXFP4 packing + LatentExpertStore GGUF streaming parity.

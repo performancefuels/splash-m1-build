@@ -186,10 +186,18 @@ struct ResidentDecoder::Sequence final {
       // one draft so the acceptance estimate can recover after a miss.
       return 0;
     } else if (smallExpertCache) {
-      // A rejected row still streams its experts. Budget half a base step
-      // per extra row when <25% fit. Comparing (1+p+...+p^k)/(1+k/2)
-      // for depths 1, 2 and 3 gives break-even probabilities near .77 and .87.
-      cap = mtpAcceptEma >= 0.87 ? 3u : (mtpAcceptEma >= 0.77 ? 2u : 1u);
+      // A rejected row still streams its experts. Default crossovers (.77/.87)
+      // can be overridden via SPLASH_NANO_MTP_P2 / SPLASH_NANO_MTP_P3 when
+      // larger cache + overlap lower the marginal cost per verification row.
+      static const double p2 = [] {
+        const char *v = std::getenv("SPLASH_NANO_MTP_P2");
+        return (v && *v) ? std::clamp(std::strtod(v, nullptr), 0.15, 0.99) : 0.77;
+      }();
+      static const double p3 = [] {
+        const char *v = std::getenv("SPLASH_NANO_MTP_P3");
+        return (v && *v) ? std::clamp(std::strtod(v, nullptr), p2, 0.99) : 0.87;
+      }();
+      cap = mtpAcceptEma >= p3 ? 3u : (mtpAcceptEma >= p2 ? 2u : 1u);
     } else if (sampling.temperature > 0.0) {
       cap = mtpAcceptEma >= 0.65 ? 3u : (mtpAcceptEma >= 0.30 ? 2u : 1u);
     } else {
@@ -899,8 +907,16 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     std::span<const uint32_t> submitTokens = result.outputTokens;
     const bool lookupArgmax = s.usesGpuVerifyArgmax(NemoChonk::maxExternalProposals + 1);
     const bool lookupFilter = s.usesGpuLogitFilter(NemoChonk::maxExternalProposals + 1);
+    // SPLASH_NANO_LOOKUP_ROI=<p>: copied tokens are proposed from matches of 4 tokens on, for as long as the chain is
+    // still likely (p or more) to be accepted whole, and only where it promises more tokens than the predictor's
+    // drafts. The target verifies either kind alike. Unset, matches of 6 on propose all that fits.
+    static const double lookupRoi = [] {
+      const char *v = std::getenv("SPLASH_NANO_LOOKUP_ROI");
+      const double p = (v && *v) ? std::strtod(v, nullptr) : 0.0;
+      return p > 0.0 ? std::clamp(p, 0.15, 0.95) : 0.0;
+    }();
     if (s.predicts(NemoChonk::maxExternalProposals + 1) && activeLanes <= 2 && (lookupArgmax || lookupFilter) &&
-        s.lookup.match().length >= 6u && room > 0 && s.limit > s.generated) {
+        s.lookup.match().length >= (lookupRoi > 0.0 ? 4u : 6u) && room > 0 && s.limit > s.generated) {
       const uint32_t maxFit = std::min({NemoChonk::maxExternalProposals, s.limit - s.generated, room});
       auto rawProps = s.lookup.proposals(maxFit);
       std::vector<uint32_t> valid;
@@ -908,6 +924,21 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       for (uint32_t t : rawProps) {
         if (t == kEnd || s.stopsThinking(t) || !s.tokenAllowed(t)) break;
         valid.push_back(t);
+      }
+      if (lookupRoi > 0.0) {
+        const auto &prior = LookupAcceptance::kPrior[LookupAcceptance::lengthBucket(s.lookup.match().length)];
+        const double sampled = s.sampling.temperature > 0.0 ? 0.92 : 1.0;
+        double survival = 1.0, expected = 0.0;
+        size_t keep = 0;
+        for (; keep < valid.size(); ++keep) {
+          survival *= sampled * prior[LookupAcceptance::depthBucket(static_cast<uint32_t>(keep))]
+                                     [static_cast<size_t>(LookupAgreement::Unknown)];
+          if (keep >= 1 && survival < lookupRoi) break;
+          expected += survival;
+        }
+        valid.resize(keep);
+        const double p = std::clamp(s.mtpAcceptEma, 0.0, 1.0);
+        if (expected <= (count >= 2 ? p + p * p : (count == 1 ? p : 0.0))) valid.clear();
       }
       if (valid.size() >= 2) {
         extCount = static_cast<uint32_t>(valid.size());

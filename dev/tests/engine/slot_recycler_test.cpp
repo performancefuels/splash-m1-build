@@ -467,6 +467,28 @@ void guessesKeepTheBounds() {
   }
 }
 
+void ranksEvictionsAndCompactionsByWorth() {
+  SlotRecycler slots(4);
+  // Worth equals key ID: lower IDs must be evicted first, ignoring recency.
+  slots.rankBy([](uint64_t key) { return float(key); });
+  const uint32_t s10 = slots.claim(10, 1, false);
+  const uint32_t s30 = slots.claim(30, 1, false);
+  const uint32_t s20 = slots.claim(20, 1, false);
+  const uint32_t s40 = slots.claim(40, 1, false);
+  // Even if key 10 is touched more recently on load 2, key 20 is next lowest unpinned on load 2.
+  slots.touch(s10, 2, false);
+  const uint32_t s50 = slots.claim(50, 2, false);
+  require(s50 == s20 && !slots.find(20) && slots.find(10), "rankBy evicted a pinned or higher-worth key");
+  require(slots.find(30) == s30 && slots.find(40) == s40, "rankBy disturbed unrelated slots");
+  // Compacting from 4 slots to 2 must evict the two lowest-worth keys (10 and 30), keeping 40 and 50.
+  std::vector<uint32_t> evicted;
+  slots.compact(
+      2, [&](uint32_t slot) { evicted.push_back(slot); }, [](uint32_t, uint32_t) {});
+  require(evicted.size() == 2, "ranked compact evicted wrong count");
+  require(!slots.find(10) && !slots.find(30) && slots.find(40) && slots.find(50),
+          "ranked compact failed to retain the highest-worth keys");
+}
+
 } // namespace
 
 int main() {
@@ -488,6 +510,7 @@ int main() {
     aWrongGuessGoesFirst();
     aGuessedGhostReturns();
     guessesKeepTheBounds();
+    ranksEvictionsAndCompactionsByWorth();
   } catch (const std::exception &error) {
     std::cerr << "slot_recycler_test: FAIL: " << error.what() << '\n';
     return 1;

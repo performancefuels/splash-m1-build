@@ -1,6 +1,7 @@
 #include "model/LatentExpertStore.hpp"
 #include "model/NanoExpertCodec.hpp"
 
+#include "model/ExpertWorth.hpp"
 #include "model/SlotRecycler.hpp"
 #include "ops/PagedKv.hpp"
 
@@ -35,6 +36,14 @@ uint32_t guessReaders() noexcept {
     const char *text = std::getenv("SPLASH_NANO_AHEAD_READERS");
     const long value = text ? std::strtol(text, nullptr, 10) : 2;
     return static_cast<uint32_t>(std::clamp<long>(value, 1, kSsdReaders));
+  }();
+  return count;
+}
+uint32_t specMaxItems() noexcept {
+  static const uint32_t count = [] {
+    const char *text = std::getenv("SPLASH_NANO_AHEAD_MAX");
+    const long value = text ? std::strtol(text, nullptr, 10) : 4;
+    return static_cast<uint32_t>(std::clamp<long>(value, 1, 8));
   }();
   return count;
 }
@@ -158,6 +167,8 @@ struct ChunkPlan final {
   uint32_t capSlots = 0;
   uint32_t floorSlots = 0;
   uint32_t floorChunks = 0;
+  bool hasLent = false;
+  uint32_t lentChunk = 0;
 };
 
 ChunkPlan buildChunkPlan(uint32_t numLayers, const LatentExpertStoreOptions &opt, uint64_t maxBufferBytes) {
@@ -187,6 +198,18 @@ ChunkPlan buildChunkPlan(uint32_t numLayers, const LatentExpertStoreOptions &opt
   const uint32_t maxChunkSlots = static_cast<uint32_t>(largestBuf / LATENT_EXPERT_SLOT_STRIDE);
   if (!maxChunkSlots) throw std::invalid_argument("device maxBufferLength cannot hold a single expert slot");
 
+  // The lent chunk is taken out of the floor, so that the floor and it together are the floor asked for and every
+  // elastic slot stays releasable (Pixtral's loan); one full layer stays in the floor proper.
+  uint32_t lentSlots = 0;
+  if (opt.lend && capSlots > LATENT_EXPERTS) {
+    const uint32_t wantLent =
+        static_cast<uint32_t>((opt.lendBytes + LATENT_EXPERT_SLOT_STRIDE - 1u) / LATENT_EXPERT_SLOT_STRIDE);
+    lentSlots = std::min({capSlots - LATENT_EXPERTS, maxChunkSlots, std::max(1u, wantLent)});
+    const uint32_t fixedSlots = std::clamp<uint32_t>(floorSlots, LATENT_EXPERTS + lentSlots, capSlots);
+    if ((fixedSlots - lentSlots + maxChunkSlots - 1u) / maxChunkSlots >= LATENT_EXPERT_MAX_CHUNKS) lentSlots = 0;
+    else floorSlots = fixedSlots - lentSlots;
+  }
+
   ChunkPlan plan;
   plan.capSlots = capSlots;
   plan.floorSlots = floorSlots;
@@ -200,10 +223,17 @@ ChunkPlan buildChunkPlan(uint32_t numLayers, const LatentExpertStoreOptions &opt
   plan.floorChunks = static_cast<uint32_t>(plan.slotsPerChunk.size());
 
   uint32_t remElastic = capSlots - floorSlots;
+  if (lentSlots > 0) {
+    plan.hasLent = true;
+    plan.lentChunk = plan.floorChunks;
+    plan.slotsPerChunk.push_back(lentSlots);
+    remElastic -= lentSlots;
+  }
+  const uint32_t fixedChunks = plan.hasLent ? plan.floorChunks + 1u : plan.floorChunks;
   if (remElastic > 0) {
-    if (plan.floorChunks >= LATENT_EXPERT_MAX_CHUNKS)
+    if (fixedChunks >= LATENT_EXPERT_MAX_CHUNKS)
       throw std::invalid_argument("expert floor already fills LATENT_EXPERT_MAX_CHUNKS");
-    const uint32_t maxElasticChunks = LATENT_EXPERT_MAX_CHUNKS - plan.floorChunks;
+    const uint32_t maxElasticChunks = LATENT_EXPERT_MAX_CHUNKS - fixedChunks;
     uint32_t elasticSlots =
         std::max<uint32_t>(1u, static_cast<uint32_t>(opt.elasticChunkBytes / LATENT_EXPERT_SLOT_STRIDE));
     const uint32_t minElasticSlots = (remElastic + maxElasticChunks - 1u) / maxElasticChunks;
@@ -216,7 +246,6 @@ ChunkPlan buildChunkPlan(uint32_t numLayers, const LatentExpertStoreOptions &opt
   }
   if (plan.slotsPerChunk.size() > LATENT_EXPERT_MAX_CHUNKS)
     throw std::invalid_argument("expert cache exceeds LATENT_EXPERT_MAX_CHUNKS");
-
   plan.firstSlot.reserve(plan.slotsPerChunk.size() + 1);
   uint32_t cursor = 0;
   for (uint32_t n : plan.slotsPerChunk) {
@@ -262,9 +291,13 @@ struct LatentExpertStore::Impl final {
   std::vector<metal::MetalBuffer> slotTables;
   std::vector<metal::MetalBuffer> chunks;
   uint32_t liveChunkCount = 0;
+  uint32_t allocatedChunkCount = 0;
+  uint64_t borrowedBytes = 0;
+  std::atomic<bool> lendingState{false};
   std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunkList;
 
   SlotRecycler recycler;
+  std::optional<ExpertWorth> worth;
   std::vector<SlotOwner> owners;
   uint64_t residentCount = 0;
   uint64_t loadSeq = 0;
@@ -292,9 +325,46 @@ struct LatentExpertStore::Impl final {
   // Prepared by load() and launched on `then` once the next GPU buffer is committed.
   AheadState pendingAhead;
   AheadState activeAhead;
-  // A decode step's guesses its layer did not need and that were being read as it ran: they end beside the step, and
-  // the next load publishes them. An item with no layer was the step's own.
-  AheadState draining;
+  // Zero-pollution host-RAM speculative staging ring for decode read-ahead:
+  // wrong or halted guesses never touch SlotRecycler or evict resident experts.
+  struct SpecBuf final {
+    std::vector<uint8_t> data;
+    uint32_t layer = UINT32_MAX;
+    uint32_t expert = UINT32_MAX;
+    uint64_t inPage = 0;
+    std::atomic<bool> ok{false};
+    SpecBuf() : data(LATENT_EXPERT_SLOT_STRIDE) {}
+  };
+  struct DecodeAhead final {
+    std::vector<std::shared_ptr<SpecBuf>> items;
+    std::shared_ptr<SsdReaders::Batch> batch;
+  };
+  std::vector<std::shared_ptr<SpecBuf>> specPool;
+  std::vector<std::shared_ptr<SpecBuf>> futureReady;
+  DecodeAhead pendingSpec, activeSpec, drainingSpec;
+
+  struct PendingSpecCopy final {
+    size_t batchIdx = 0;
+    std::shared_ptr<SpecBuf> buf;
+    uint32_t slot = 0;
+    uint32_t layer = 0;
+    uint32_t expert = 0;
+  };
+  struct SplitInFlight final {
+    uint32_t layer = 0;
+    uint32_t rows = 0;
+    uint64_t thisLoad = 0;
+    uint32_t distinctCount = 0;
+    uint32_t prefetchedHits = 0;
+    std::vector<PendingRead> missReads;
+    std::shared_ptr<SsdReaders::Batch> missBatch;
+    std::shared_ptr<std::atomic<uint64_t>> missBytes;
+    std::vector<PendingSpecCopy> specCopies;
+    std::shared_ptr<SsdReaders::Batch> specBatch;
+    std::vector<std::shared_ptr<SpecBuf>> specKeepAlive;
+    bool active = false;
+  };
+  SplitInFlight split;
 
   mutable std::mutex statsMutex;
   ExpertStoreStats published;
@@ -332,7 +402,21 @@ struct LatentExpertStore::Impl final {
       chunks[c] = backend.allocateBuffer(uint64_t{plan.slotsPerChunk[c]} * LATENT_EXPERT_SLOT_STRIDE,
                                          metal::BufferStorage::Shared, "latent expert floor");
     }
+    if (plan.hasLent) {
+      chunks[plan.lentChunk] = backend.allocateBuffer(
+          uint64_t{plan.slotsPerChunk[plan.lentChunk]} * LATENT_EXPERT_SLOT_STRIDE,
+          metal::BufferStorage::Shared, "latent expert lent");
+      allocatedChunkCount = plan.floorChunks + 1u;
+    } else {
+      allocatedChunkCount = plan.floorChunks;
+    }
     liveChunkCount = plan.floorChunks;
+    if (const char *keepPath = std::getenv("SPLASH_EXPERT_KEEP"); keepPath && *keepPath) {
+      worth.emplace(std::filesystem::path(keepPath), numLayers, LATENT_EXPERTS, LATENT_ROUTES);
+      recycler.rankBy([this](uint64_t key) {
+        return worth->worth(static_cast<uint32_t>(key >> 16), static_cast<uint32_t>(key & 0xFFFFu));
+      });
+    }
     rebuildLiveChunksLocked();
     publishStatsLocked();
   }
@@ -449,16 +533,75 @@ struct LatentExpertStore::Impl final {
     uses[useIdx].readBytes += movedAhead;
   }
 
+  void recycleSpecBufLocked(std::shared_ptr<SpecBuf> buf) {
+    if (!buf) return;
+    buf->layer = UINT32_MAX;
+    buf->expert = UINT32_MAX;
+    buf->inPage = 0;
+    buf->ok.store(false, std::memory_order_relaxed);
+    if (specPool.size() < 16) specPool.push_back(std::move(buf));
+  }
+
+  std::shared_ptr<SpecBuf> acquireSpecBufLocked() {
+    if (!specPool.empty()) {
+      auto b = std::move(specPool.back());
+      specPool.pop_back();
+      b->ok.store(false, std::memory_order_relaxed);
+      return b;
+    }
+    return std::make_shared<SpecBuf>();
+  }
+
+  void stopSpecAheadLocked() {
+    if (activeSpec.batch) {
+      readers->stop(*activeSpec.batch);
+      activeSpec.batch.reset();
+      for (auto &b : activeSpec.items) recycleSpecBufLocked(std::move(b));
+      activeSpec.items.clear();
+    }
+    if (drainingSpec.batch) {
+      readers->stop(*drainingSpec.batch);
+      drainingSpec.batch.reset();
+      for (auto &b : drainingSpec.items) recycleSpecBufLocked(std::move(b));
+      drainingSpec.items.clear();
+    }
+    for (auto &b : pendingSpec.items) recycleSpecBufLocked(std::move(b));
+    pendingSpec.items.clear();
+    for (auto &b : futureReady) recycleSpecBufLocked(std::move(b));
+    futureReady.clear();
+  }
+
   void stopAheadLocked() {
     retireAheadBatchLocked(false);
-    endDrainingLocked(false);
+    stopSpecAheadLocked();
+  }
+
+  void recordWorthLocked(uint32_t layer, uint32_t rows, bool isPrefill, const ExpertMask &needed,
+                         const std::array<uint32_t, LATENT_EXPERTS> *counts = nullptr) {
+    if (!worth) return;
+    if (!isPrefill) {
+      // A pass begins at the first target layer: the predictor's layer runs once per draft before it.
+      if (layer == 0) worth->beginPass();
+      for (uint32_t word = 0; word < needed.size(); ++word) {
+        uint64_t bits = needed[word];
+        while (bits) {
+          const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+          bits &= (bits - 1);
+          worth->used(layer, word * 64u + bit);
+        }
+      }
+    } else if (counts) {
+      for (uint32_t e = 0; e < LATENT_EXPERTS; ++e)
+        if ((*counts)[e]) worth->prompted(layer, e, (*counts)[e], rows);
+    }
   }
 
   void publishStatsLocked() {
     ExpertStoreStats s;
     const uint64_t tables = slotTableBytesFor(numLayers);
+    const uint32_t minAlloc = plan.hasLent ? plan.floorChunks + 1u : plan.floorChunks;
     s.capBytes = tables + uint64_t{plan.capSlots} * LATENT_EXPERT_SLOT_STRIDE;
-    s.floorBytes = tables + uint64_t{plan.floorSlots} * LATENT_EXPERT_SLOT_STRIDE;
+    s.floorBytes = tables + uint64_t{plan.firstSlot[minAlloc]} * LATENT_EXPERT_SLOT_STRIDE;
     s.capChunks = plan.slotsPerChunk.size();
     s.experts = uint64_t{numLayers} * LATENT_EXPERTS;
     s.slotBytes = {LATENT_EXPERT_SLOT_STRIDE};
@@ -467,19 +610,20 @@ struct LatentExpertStore::Impl final {
     s.failure = failure;
     if (!released) {
       const uint32_t liveSlots = liveSlotsLocked();
+      const uint32_t allocSlots = plan.firstSlot[allocatedChunkCount];
       s.chunks = liveChunkCount;
-      s.arenaBytes = uint64_t{liveSlots} * LATENT_EXPERT_SLOT_STRIDE;
+      s.arenaBytes = uint64_t{allocSlots} * LATENT_EXPERT_SLOT_STRIDE;
       s.liveBytes = tables + s.arenaBytes;
       s.slots = liveSlots;
       s.resident = residentCount;
       if (!failed) {
-        if (liveChunkCount > plan.floorChunks) {
-          s.releaseUnitBytes = uint64_t{plan.slotsPerChunk[liveChunkCount - 1]} * LATENT_EXPERT_SLOT_STRIDE;
-          for (uint32_t c = liveChunkCount; c > plan.floorChunks; --c)
+        if (allocatedChunkCount > minAlloc) {
+          s.releaseUnitBytes = uint64_t{plan.slotsPerChunk[allocatedChunkCount - 1]} * LATENT_EXPERT_SLOT_STRIDE;
+          for (uint32_t c = allocatedChunkCount; c > minAlloc; --c)
             s.releaseUnits.push_back(uint64_t{plan.slotsPerChunk[c - 1]} * LATENT_EXPERT_SLOT_STRIDE);
         }
-        if (liveChunkCount < plan.slotsPerChunk.size()) {
-          s.growUnitBytes = uint64_t{plan.slotsPerChunk[liveChunkCount]} * LATENT_EXPERT_SLOT_STRIDE;
+        if (allocatedChunkCount < plan.slotsPerChunk.size()) {
+          s.growUnitBytes = uint64_t{plan.slotsPerChunk[allocatedChunkCount]} * LATENT_EXPERT_SLOT_STRIDE;
         }
       }
     }
@@ -527,91 +671,110 @@ struct LatentExpertStore::Impl final {
     recycler.free(it.slot);
   }
 
-  // Ends the reads of `draining`, and keeps what they read if `publish`.
-  void endDrainingLocked(bool publish) {
-    if (!draining.batch) return;
-    readers->stop(*draining.batch);
-    const auto batch = std::move(draining.batch);
-    const auto items = std::move(draining.items);
-    draining = {};
-    std::vector<PendingRead> rest;
+  // Zero-pollution speculative read-ahead planning: picks up to SPLASH_NANO_AHEAD_MAX
+  // missing experts (L+1 first, then optional L+2) into host staging buffers without
+  // evicting any resident SlotRecycler entry.
+  void planSpecLocked(const ops::LatentGuess &guess, uint32_t rows) {
+    for (auto &b : pendingSpec.items) recycleSpecBufLocked(std::move(b));
+    pendingSpec.items.clear();
+    if (!guess.perRow || rows > ops::kLatentGuessRows || guess.layer >= numLayers) return;
+    const uint32_t maxItems = specMaxItems();
+    auto alreadyStaged = [&](uint32_t l, uint32_t e) {
+      for (const auto &b : futureReady)
+        if (b->layer == l && b->expert == e) return true;
+      for (const auto &b : drainingSpec.items)
+        if (b->layer == l && b->expert == e) return true;
+      for (const auto &b : pendingSpec.items)
+        if (b->layer == l && b->expert == e) return true;
+      return false;
+    };
+    auto addFrom = [&](const metal::MetalBuffer &routesBuf, uint32_t targetLayer, uint32_t perRow) {
+      if (!routesBuf || !perRow || targetLayer >= numLayers || pendingSpec.items.size() >= maxItems) return;
+      const auto *ids = static_cast<const uint32_t *>(routesBuf.contents());
+      const uint32_t limit = std::min<uint32_t>(perRow, LATENT_ROUTES);
+      for (uint32_t rank = 0; rank < limit && pendingSpec.items.size() < maxItems; ++rank)
+        for (uint32_t row = 0; row < rows && pendingSpec.items.size() < maxItems; ++row) {
+          const uint32_t e = ids[row * LATENT_ROUTES + rank];
+          if (e >= LATENT_EXPERTS) continue;
+          if (recycler.find(expertKey(targetLayer, e))) continue;
+          if (alreadyStaged(targetLayer, e)) continue;
+          auto buf = acquireSpecBufLocked();
+          buf->layer = targetLayer;
+          buf->expert = e;
+          pendingSpec.items.push_back(std::move(buf));
+        }
+    };
+    addFrom(guess.routes, guess.layer, guess.perRow);
+    if (guess.perRow2 && guess.routes2 && guess.layer2 < numLayers && guess.layer2 != guess.layer)
+      addFrom(guess.routes2, guess.layer2, guess.perRow2);
+  }
+
+  // Harvest completed and in-flight speculative reads for `layer` without blocking.
+  void harvestSpecLocked(uint32_t layer, const ExpertMask &needed,
+                         std::vector<std::shared_ptr<SpecBuf>> &readyHits,
+                         std::vector<std::pair<size_t, std::shared_ptr<SpecBuf>>> &inFlightHits,
+                         std::shared_ptr<SsdReaders::Batch> &inFlightBatch,
+                         std::vector<std::shared_ptr<SpecBuf>> &keepAlive) {
+    // 1. Reclaim any expired futureReady entries and pull matching ones for `layer`.
+    std::vector<std::shared_ptr<SpecBuf>> keptFuture;
+    keptFuture.reserve(futureReady.size());
+    for (auto &b : futureReady) {
+      if (b->layer == layer && (needed[b->expert >> 6] >> (b->expert & 63u) & 1)) {
+        readyHits.push_back(std::move(b));
+      } else if (b->layer > layer) {
+        keptFuture.push_back(std::move(b));
+      } else {
+        recycleSpecBufLocked(std::move(b));
+      }
+    }
+    futureReady = std::move(keptFuture);
+
+    // 2. Reap finished drainingSpec if its tasks all ended; otherwise stop before reusing slot.
+    if (drainingSpec.batch) {
+      readers->stop(*drainingSpec.batch);
+      drainingSpec.batch.reset();
+      for (auto &b : drainingSpec.items) {
+        const bool ok = b->ok.load(std::memory_order_acquire);
+        if (ok && b->layer == layer && (needed[b->expert >> 6] >> (b->expert & 63u) & 1)) readyHits.push_back(std::move(b));
+        else if (ok && b->layer > layer) futureReady.push_back(std::move(b));
+        else recycleSpecBufLocked(std::move(b));
+      }
+      drainingSpec.items.clear();
+    }
+
+    // 3. Halt activeSpec so demand reads get 100% of the SSD immediately.
+    if (!activeSpec.batch) return;
+    readers->halt(*activeSpec.batch);
+    const size_t taken = activeSpec.batch->taken();
+    for (size_t i = taken; i < activeSpec.items.size(); ++i) recycleSpecBufLocked(std::move(activeSpec.items[i]));
+    activeSpec.items.resize(std::min(taken, activeSpec.items.size()));
+
+    auto batch = std::move(activeSpec.batch);
+    auto items = std::move(activeSpec.items);
+    activeSpec = {};
+    bool hasInFlight = false;
     for (size_t i = 0; i < items.size(); ++i) {
-      if (items[i].layer == UINT32_MAX) continue;
-      if (publish && !batch->failed(i)) rest.push_back(items[i]);
-      else dropAheadLocked(items[i]);
-    }
-    if (!rest.empty()) validateBatchLocked(rest);
-    for (const PendingRead &it : rest) writeSlotTableLocked(it.layer, it.expert, encodedSlotLocked(it.slot));
-    const uint64_t moved = aheadReadBytes[1].exchange(0, std::memory_order_relaxed);
-    const std::lock_guard sl(statsMutex);
-    uses[1].readAhead += rest.size();
-    uses[1].readBytes += moved;
-  }
-
-  // Takes from a decode step's read ahead, which its layer halted, the experts the step needs: waits for those alone,
-  // and reads one that failed once more, now for the step. The others go on beside it (`draining`).
-  void settleGuessesLocked(const ExpertMask &needed) {
-    draining = std::move(activeAhead);
-    activeAhead = {};
-    std::vector<PendingRead> mine, again;
-    for (size_t i = 0; i < draining.items.size(); ++i) {
-      PendingRead &it = draining.items[i];
-      if (!(needed[it.expert >> 6] >> (it.expert & 63u) & 1)) continue;
-      while (!draining.batch->ended(i)) std::this_thread::yield();
-      mine.push_back(it);
-      if (draining.batch->failed(i)) again.push_back(it);
-      it.layer = UINT32_MAX;
-    }
-    if (!mine.empty()) validateBatchLocked(mine);
-    if (!again.empty()) {
-      std::atomic<uint64_t> bytes{0};
-      const auto retry = readers->runBatch(again.size(), [&](size_t i) {
-        bytes.fetch_add(readExpertIntoSlot(layers[again[i].layer][again[i].expert], slotPointerLocked(again[i].slot)),
-                        std::memory_order_relaxed);
-      });
-      totalReadBytes.fetch_add(bytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
-      {
-        const std::lock_guard sl(statsMutex);
-        uses[1].readBytes += bytes.load(std::memory_order_relaxed);
+      auto &b = items[i];
+      const bool wanted = b->layer == layer && (needed[b->expert >> 6] >> (b->expert & 63u) & 1);
+      if (batch->ended(i)) {
+        if (wanted && !batch->failed(i) && b->ok.load(std::memory_order_acquire)) {
+          readyHits.push_back(std::move(b));
+        } else if (b->layer > layer && !batch->failed(i) && b->ok.load(std::memory_order_acquire)) {
+          futureReady.push_back(std::move(b));
+        } else {
+          recycleSpecBufLocked(std::move(b));
+        }
+      } else if (wanted) {
+        inFlightHits.push_back({i, b});
+        keepAlive.push_back(b);
+        hasInFlight = true;
+      } else {
+        drainingSpec.items.push_back(std::move(b));
       }
-      validateBatchLocked(again, retry->failure());
     }
-    for (const PendingRead &it : mine) writeSlotTableLocked(it.layer, it.expert, encodedSlotLocked(it.slot));
-    const std::lock_guard sl(statsMutex);
-    uses[1].readAhead += mine.size();
+    if (hasInFlight) inFlightBatch = batch;
+    if (!drainingSpec.items.empty()) drainingSpec.batch = std::move(batch);
   }
-
-  // Plans the read ahead of the layer whose routes `guess` holds, best first for each row: every row's best, then every
-  // row's second, and so on, since its layer may ask before the last is read.
-  void planGuessesLocked(const ops::LatentGuess &guess, uint32_t rows, uint64_t thisLoad) {
-    const auto *ids = static_cast<const uint32_t *>(guess.routes.contents());
-    const uint32_t perRow = std::min<uint32_t>(guess.perRow, LATENT_ROUTES);
-    std::array<uint32_t, ops::kLatentGuessRows * LATENT_ROUTES> wanted;
-    uint32_t count = 0;
-    for (uint32_t rank = 0; rank < perRow; ++rank)
-      for (uint32_t row = 0; row < rows; ++row) {
-        const uint32_t e = ids[row * LATENT_ROUTES + rank];
-        if (e >= LATENT_EXPERTS) continue;
-        // A resident one stays for its layer: no guess may take its slot.
-        if (const auto slot = recycler.find(expertKey(guess.layer, e))) recycler.touch(*slot, thisLoad, true);
-        else wanted[count++] = e;
-      }
-    std::vector<PendingRead> items;
-    items.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-      const uint64_t key = expertKey(guess.layer, wanted[i]);
-      if (recycler.find(key)) continue;
-      const uint32_t slot = recycler.guess(key, thisLoad);
-      clearOwnerLocked(slot);
-      setOwnerLocked(slot, guess.layer, wanted[i]);
-      items.push_back({guess.layer, wanted[i], slot});
-    }
-    if (items.empty()) return;
-    pendingAhead.layer = guess.layer;
-    pendingAhead.items = std::move(items);
-    pendingAhead.usePrefill = false;
-  }
-
   void load(uint32_t layer, uint32_t rows, bool isPrefill, const metal::MetalBuffer &routesBuf,
             const metal::MetalBuffer &tileDescsBuf, const ops::LatentGuess &guess) {
     const std::lock_guard lock(mutex);
@@ -622,24 +785,16 @@ struct LatentExpertStore::Impl final {
     // Drop any stale pending ahead that was never started.
     for (const auto &it : pendingAhead.items) dropAheadLocked(it);
     pendingAhead = {};
-    endDrainingLocked(true);
+    for (auto &b : pendingSpec.items) recycleSpecBufLocked(std::move(b));
+    pendingSpec.items.clear();
 
     // Finish matching prefill prefetch or cleanly stop mismatched prefetch.
     const bool atLayer = activeAhead.batch && activeAhead.layer == layer;
     const bool matchingAhead = atLayer && isPrefill && activeAhead.usePrefill;
-    const bool guessed = atLayer && !isPrefill && !activeAhead.usePrefill;
     ExpertMask prefetchedMask{};
-    if (guessed) {
-      // The step's own reads come first now: guesses no reader took yet are dropped, and the needed ones among them
-      // are read as any other missing expert.
-      readers->halt(*activeAhead.batch);
-      const size_t taken = activeAhead.batch->taken();
-      for (size_t i = taken; i < activeAhead.items.size(); ++i) dropAheadLocked(activeAhead.items[i]);
-      activeAhead.items.resize(std::min(taken, activeAhead.items.size()));
-    }
-    if (matchingAhead || guessed)
+    if (matchingAhead)
       for (const auto &it : activeAhead.items) prefetchedMask[it.expert >> 6] |= (uint64_t{1} << (it.expert & 63u));
-    if (!guessed) retireAheadBatchLocked(matchingAhead);
+    retireAheadBatchLocked(matchingAhead);
 
     const bool large = isPrefill && rows >= prefillAheadMinRows;
     if (scanned && !large) finishScanLocked();
@@ -647,13 +802,17 @@ struct LatentExpertStore::Impl final {
 
     // Collect distinct routed experts for this layer.
     std::array<uint32_t, LATENT_EXPERTS> counts;
-    if (large) counts.fill(0);
+    const bool wantCounts = large || (isPrefill && worth.has_value());
+    if (wantCounts) counts.fill(0);
     ExpertMask needed{};
     if (rows == 1) {
       const auto *r = static_cast<const uint32_t *>(routesBuf.contents());
       for (uint32_t i = 0; i < LATENT_ROUTES; ++i) {
         const uint32_t e = r[i];
-        if (e < LATENT_EXPERTS) needed[e >> 6] |= (uint64_t{1} << (e & 63u));
+        if (e < LATENT_EXPERTS) {
+          needed[e >> 6] |= (uint64_t{1} << (e & 63u));
+          if (wantCounts) ++counts[e];
+        }
       }
     } else {
       const auto *descs = static_cast<const uint32_t *>(tileDescsBuf.contents());
@@ -665,20 +824,30 @@ struct LatentExpertStore::Impl final {
         const uint32_t e = tile[0];
         if (e >= LATENT_EXPERTS) continue;
         needed[e >> 6] |= (uint64_t{1} << (e & 63u));
-        if (large) counts[e] += tile[2];
+        if (wantCounts) counts[e] += tile[2];
       }
     }
+    recordWorthLocked(layer, rows, isPrefill, needed, wantCounts ? &counts : nullptr);
 
+    std::vector<std::shared_ptr<SpecBuf>> specReady;
+    std::vector<std::pair<size_t, std::shared_ptr<SpecBuf>>> specInFlight;
+    std::shared_ptr<SsdReaders::Batch> specInFlightBatch;
+    std::vector<std::shared_ptr<SpecBuf>> specKeep;
+    if (!isPrefill)
+      harvestSpecLocked(layer, needed, specReady, specInFlight, specInFlightBatch, specKeep);
+    else
+      stopSpecAheadLocked();
+    // (distinct experts already collected above)
     ++loadSeq;
     const uint64_t thisLoad = loadSeq;
     uint32_t distinctCount = 0;
     uint32_t prefetchedHits = 0;
     auto &missingExperts = scratchMissing;
     missingExperts.clear();
-    // Guesses still being read keep their slots through this load, needed or not.
-    if (guessed)
-      for (const auto &it : activeAhead.items) recycler.touch(it.slot, thisLoad, true);
-
+    ExpertMask specReadyMask{};
+    for (const auto &b : specReady) specReadyMask[b->expert >> 6] |= (uint64_t{1} << (b->expert & 63u));
+    ExpertMask specFlightMask{};
+    for (const auto &[_, b] : specInFlight) specFlightMask[b->expert >> 6] |= (uint64_t{1} << (b->expert & 63u));
     // Pass 1: pin all currently resident hits so evictions in Pass 2 never touch them.
     for (uint32_t word = 0; word < needed.size(); ++word) {
       uint64_t bits = needed[word];
@@ -693,10 +862,31 @@ struct LatentExpertStore::Impl final {
           writeSlotTableLocked(layer, e, encodedSlotLocked(*slot));
           if (prefetchedMask[word] & (uint64_t{1} << bit)) ++prefetchedHits;
         } else {
-          missingExperts.push_back(e);
+          if (!(specReadyMask[word] & (uint64_t{1} << bit)) && !(specFlightMask[word] & (uint64_t{1} << bit)))
+            missingExperts.push_back(e);
         }
       }
     }
+    // Claim slots for the speculative hits that ended. Their copies wait until this layer's own reads have started.
+    std::vector<PendingRead> specPromoted;
+    std::vector<std::pair<uint32_t, std::shared_ptr<SpecBuf>>> specCopies;
+    for (auto &b : specReady) {
+      const uint64_t key = expertKey(layer, b->expert);
+      if (recycler.find(key)) { recycleSpecBufLocked(std::move(b)); continue; }
+      const uint32_t slot = recycler.claim(key, thisLoad, scan);
+      clearOwnerLocked(slot);
+      setOwnerLocked(slot, layer, b->expert);
+      specPromoted.push_back({layer, b->expert, slot});
+      specCopies.emplace_back(slot, std::move(b));
+      ++prefetchedHits;
+    }
+    const auto copySpec = [&] {
+      for (auto &[slot, b] : specCopies) {
+        std::memcpy(slotPointerLocked(slot), b->data.data() + b->inPage, LATENT_EXPERT_SLOT_BYTES);
+        recycleSpecBufLocked(std::move(b));
+      }
+      specCopies.clear();
+    };
 
     // Pass 2: claim slots for missing experts and read in parallel on SsdReaders.
     auto &reads = scratchReads;
@@ -709,33 +899,103 @@ struct LatentExpertStore::Impl final {
       reads.push_back({layer, e, slot});
     }
 
+    std::shared_ptr<SsdReaders::Batch> batch;
     if (!reads.empty()) {
-      std::atomic<uint64_t> batchBytes{0};
-      auto batch = readers->runBatch(reads.size(), [this, &reads, &batchBytes](size_t idx) {
-        const PendingRead &req = reads[idx];
-        uint8_t *dst = slotPointerLocked(req.slot);
-        batchBytes.fetch_add(readExpertIntoSlot(layers[req.layer][req.expert], dst), std::memory_order_relaxed);
-      });
-      const uint64_t moved = batchBytes.load(std::memory_order_relaxed);
+      uint64_t moved = 0;
+      if (specCopies.empty()) {
+        std::atomic<uint64_t> batchBytes{0};
+        batch = readers->runBatch(reads.size(), [this, &reads, &batchBytes](size_t idx) {
+          const PendingRead &req = reads[idx];
+          uint8_t *dst = slotPointerLocked(req.slot);
+          batchBytes.fetch_add(readExpertIntoSlot(layers[req.layer][req.expert], dst), std::memory_order_relaxed);
+        });
+        moved = batchBytes.load(std::memory_order_relaxed);
+      } else {
+        // The drive reads while the hits are copied.
+        auto bytes = std::make_shared<std::atomic<uint64_t>>(0);
+        std::vector<std::pair<const PlannedSource *, uint8_t *>> targets;
+        targets.reserve(reads.size());
+        for (const PendingRead &req : reads) targets.emplace_back(&layers[req.layer][req.expert], slotPointerLocked(req.slot));
+        batch = readers->start(
+            targets.size(),
+            [targets = std::move(targets), bytes](size_t idx) {
+              bytes->fetch_add(readExpertIntoSlot(*targets[idx].first, targets[idx].second), std::memory_order_relaxed);
+            },
+            readers->readers());
+        copySpec();
+        readers->finish(*batch);
+        moved = bytes->load(std::memory_order_relaxed);
+      }
       {
         const std::lock_guard sl(statsMutex);
         uses[useIdx].readBytes += moved;
       }
       totalReadBytes.fetch_add(moved, std::memory_order_relaxed);
-
+    }
+    copySpec();
+    if (!specPromoted.empty()) {
+      validateBatchLocked(specPromoted);
+      for (const PendingRead &it : specPromoted) writeSlotTableLocked(it.layer, it.expert, encodedSlotLocked(it.slot));
+    }
+    if (batch) {
       validateBatchLocked(reads, batch->failure());
       for (const PendingRead &req : reads) {
         writeSlotTableLocked(req.layer, req.expert, encodedSlotLocked(req.slot));
       }
     }
-    if (guessed) settleGuessesLocked(needed);
-
+    // Wait only for needed in-flight speculative reads, then promote (or retry on failure).
+    if (!specInFlight.empty()) {
+      std::vector<PendingRead> specDone, specRetry;
+      for (auto &[idx, b] : specInFlight) {
+        while (!specInFlightBatch->ended(idx)) std::this_thread::yield();
+        const uint64_t key = expertKey(layer, b->expert);
+        if (recycler.find(key)) continue;
+        const uint32_t slot = recycler.claim(key, thisLoad, scan);
+        clearOwnerLocked(slot);
+        setOwnerLocked(slot, layer, b->expert);
+        if (!specInFlightBatch->failed(idx) && b->ok.load(std::memory_order_acquire)) {
+          std::memcpy(slotPointerLocked(slot), b->data.data() + b->inPage, LATENT_EXPERT_SLOT_BYTES);
+          specDone.push_back({layer, b->expert, slot});
+          ++prefetchedHits;
+        } else {
+          specRetry.push_back({layer, b->expert, slot});
+        }
+      }
+      for (auto &b : specKeep) recycleSpecBufLocked(std::move(b));
+      if (!specDone.empty()) {
+        validateBatchLocked(specDone);
+        for (const PendingRead &it : specDone) writeSlotTableLocked(it.layer, it.expert, encodedSlotLocked(it.slot));
+      }
+      if (!specRetry.empty()) {
+        std::atomic<uint64_t> bytes{0};
+        const auto retry = readers->runBatch(specRetry.size(), [&](size_t i) {
+          bytes.fetch_add(readExpertIntoSlot(layers[specRetry[i].layer][specRetry[i].expert],
+                                             slotPointerLocked(specRetry[i].slot)),
+                          std::memory_order_relaxed);
+        });
+        totalReadBytes.fetch_add(bytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        {
+          const std::lock_guard sl(statsMutex);
+          uses[useIdx].readBytes += bytes.load(std::memory_order_relaxed);
+        }
+        validateBatchLocked(specRetry, retry->failure());
+        for (const PendingRead &it : specRetry) writeSlotTableLocked(it.layer, it.expert, encodedSlotLocked(it.slot));
+      }
+    }
+    {
+      const uint64_t specMoved = aheadReadBytes[1].exchange(0, std::memory_order_relaxed);
+      if (specMoved) {
+        const std::lock_guard sl(statsMutex);
+        uses[1].readBytes += specMoved;
+      }
+    }
     {
       const std::lock_guard sl(statsMutex);
       uses[useIdx].loads += 1;
       uses[useIdx].routed += distinctCount;
       uses[useIdx].read += reads.size() + prefetchedHits;
       uses[useIdx].prefetched += prefetchedHits;
+      if (!isPrefill) uses[1].readAhead += prefetchedHits;
     }
 
     if (large) {
@@ -778,67 +1038,359 @@ struct LatentExpertStore::Impl final {
       }
     }
     if (!isPrefill && guess.perRow && rows <= ops::kLatentGuessRows && guess.layer < numLayers && guess.layer != layer)
-      planGuessesLocked(guess, rows, thisLoad);
+      planSpecLocked(guess, rows);
+    publishStatsLocked();
+  }
+
+  // Bit-exact Split Load Phase 1 (runs in ~30 us during mixer + shared_ffn):
+  // partitions tileDescs into hitTileDescs (resident + finished spec hits) and
+  // missTileDescs, writes ALL slotTable entries now, and starts NVMe miss reads async.
+  void planSplitLoad(uint32_t layer, uint32_t rows, const metal::MetalBuffer &tileDescsBuf,
+                     const metal::MetalBuffer &hitTileDescsBuf, const metal::MetalBuffer &missTileDescsBuf) {
+    const std::lock_guard lock(mutex);
+    if (failed) throw std::runtime_error("latent expert store failed: " + failure);
+    if (released) throw std::logic_error("latent expert load while store is released");
+    for (const auto &it : pendingAhead.items) dropAheadLocked(it);
+    pendingAhead = {};
+    for (auto &b : pendingSpec.items) recycleSpecBufLocked(std::move(b));
+    pendingSpec.items.clear();
+    retireAheadBatchLocked(false);
+    if (scanned) finishScanLocked();
+
+    const auto *descs = static_cast<const uint32_t *>(tileDescsBuf.contents());
+    const uint32_t totalTiles = descs[1];
+    const uint32_t maxTiles = static_cast<uint32_t>(tileDescsBuf.sizeBytes() / 16u);
+    const uint32_t capped = std::min(totalTiles, maxTiles > 2u ? maxTiles - 2u : 0u);
+    ExpertMask needed{};
+    for (uint32_t t = 0; t < capped; ++t) {
+      const uint32_t e = descs[(2u + t) * 4u];
+      if (e < LATENT_EXPERTS) needed[e >> 6] |= (uint64_t{1} << (e & 63u));
+    }
+    recordWorthLocked(layer, rows, false, needed);
+
+    std::vector<std::shared_ptr<SpecBuf>> specReady;
+    std::vector<std::pair<size_t, std::shared_ptr<SpecBuf>>> specInFlight;
+    std::shared_ptr<SsdReaders::Batch> specInFlightBatch;
+    std::vector<std::shared_ptr<SpecBuf>> specKeep;
+    harvestSpecLocked(layer, needed, specReady, specInFlight, specInFlightBatch, specKeep);
+
+    ++loadSeq;
+    const uint64_t thisLoad = loadSeq;
+    uint32_t distinctCount = 0, prefetchedHits = 0;
+    ExpertMask isHit{};
+    ExpertMask specReadyMask{}, specFlightMask{};
+    for (const auto &b : specReady) specReadyMask[b->expert >> 6] |= (uint64_t{1} << (b->expert & 63u));
+    for (const auto &[_, b] : specInFlight) specFlightMask[b->expert >> 6] |= (uint64_t{1} << (b->expert & 63u));
+
+    auto &missingExperts = scratchMissing;
+    missingExperts.clear();
+    for (uint32_t word = 0; word < needed.size(); ++word) {
+      uint64_t bits = needed[word];
+      while (bits) {
+        const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+        bits &= (bits - 1);
+        const uint32_t e = word * 64u + bit;
+        ++distinctCount;
+        if (const auto slot = recycler.find(expertKey(layer, e))) {
+          recycler.touch(*slot, thisLoad, false);
+          writeSlotTableLocked(layer, e, encodedSlotLocked(*slot));
+          isHit[word] |= (uint64_t{1} << bit);
+        } else if (!(specReadyMask[word] & (uint64_t{1} << bit)) && !(specFlightMask[word] & (uint64_t{1} << bit))) {
+          missingExperts.push_back(e);
+        }
+      }
+    }
+    // Speculative hits that ended run with the resident ones. Their copies wait until the misses' reads have started.
+    std::vector<PendingRead> specPromoted;
+    std::vector<std::pair<uint32_t, std::shared_ptr<SpecBuf>>> specCopies;
+    for (auto &b : specReady) {
+      const uint64_t key = expertKey(layer, b->expert);
+      if (recycler.find(key)) { recycleSpecBufLocked(std::move(b)); continue; }
+      const uint32_t slot = recycler.claim(key, thisLoad, false);
+      clearOwnerLocked(slot);
+      setOwnerLocked(slot, layer, b->expert);
+      specPromoted.push_back({layer, b->expert, slot});
+      isHit[b->expert >> 6] |= (uint64_t{1} << (b->expert & 63u));
+      specCopies.emplace_back(slot, std::move(b));
+      ++prefetchedHits;
+    }
+
+    // Partition tileDescs into hitTileDescs and missTileDescs (indirect headers at [0], [1]).
+    auto *hitOut = static_cast<uint32_t *>(hitTileDescsBuf.contents());
+    auto *missOut = static_cast<uint32_t *>(missTileDescsBuf.contents());
+    uint32_t hitCount = 0, missCount = 0;
+    for (uint32_t t = 0; t < capped; ++t) {
+      const uint32_t *src = descs + (2u + t) * 4u;
+      const uint32_t e = src[0];
+      if (e < LATENT_EXPERTS && (isHit[e >> 6] >> (e & 63u) & 1)) {
+        std::memcpy(hitOut + (2u + hitCount) * 4u, src, 16);
+        ++hitCount;
+      } else {
+        std::memcpy(missOut + (2u + missCount) * 4u, src, 16);
+        ++missCount;
+      }
+    }
+    const uint32_t expX = descs[0], conX = descs[4];
+    hitOut[0] = expX; hitOut[1] = hitCount; hitOut[2] = 1; hitOut[3] = 0;
+    hitOut[4] = conX; hitOut[5] = hitCount; hitOut[6] = 1; hitOut[7] = 0;
+    missOut[0] = expX; missOut[1] = missCount; missOut[2] = 1; missOut[3] = 0;
+    missOut[4] = conX; missOut[5] = missCount; missOut[6] = 1; missOut[7] = 0;
+
+    // Claim slots for ALL misses AND in-flight spec reads NOW and write slotTable NOW
+    // so finishSplitLoad never touches slotTable while hitTileDescs executes on GPU!
+    split = {};
+    split.active = true;
+    split.layer = layer;
+    split.rows = rows;
+    split.thisLoad = thisLoad;
+    split.distinctCount = distinctCount;
+    split.prefetchedHits = prefetchedHits;
+    split.specBatch = std::move(specInFlightBatch);
+    split.specKeepAlive = std::move(specKeep);
+
+    for (auto &[idx, b] : specInFlight) {
+      const uint64_t key = expertKey(layer, b->expert);
+      if (recycler.find(key)) continue;
+      const uint32_t slot = recycler.claim(key, thisLoad, false);
+      clearOwnerLocked(slot);
+      setOwnerLocked(slot, layer, b->expert);
+      writeSlotTableLocked(layer, b->expert, encodedSlotLocked(slot));
+      split.specCopies.push_back({idx, b, slot, layer, b->expert});
+    }
+
+    split.missReads.reserve(missingExperts.size());
+    std::vector<std::pair<const PlannedSource *, uint8_t *>> targets;
+    targets.reserve(missingExperts.size());
+    for (uint32_t e : missingExperts) {
+      const uint64_t key = expertKey(layer, e);
+      const uint32_t slot = recycler.claim(key, thisLoad, false);
+      clearOwnerLocked(slot);
+      setOwnerLocked(slot, layer, e);
+      writeSlotTableLocked(layer, e, encodedSlotLocked(slot));
+      split.missReads.push_back({layer, e, slot});
+      targets.emplace_back(&layers[layer][e], slotPointerLocked(slot));
+    }
+    if (!targets.empty()) {
+      split.missBytes = std::make_shared<std::atomic<uint64_t>>(0);
+      auto bytes = split.missBytes;
+      split.missBatch = readers->start(
+          targets.size(),
+          [targets = std::move(targets), bytes = std::move(bytes)](size_t idx) {
+            bytes->fetch_add(readExpertIntoSlot(*targets[idx].first, targets[idx].second), std::memory_order_relaxed);
+          },
+          readers->readers());
+    }
+    for (auto &[slot, b] : specCopies) {
+      std::memcpy(slotPointerLocked(slot), b->data.data() + b->inPage, LATENT_EXPERT_SLOT_BYTES);
+      recycleSpecBufLocked(std::move(b));
+    }
+    if (!specPromoted.empty()) {
+      try {
+        validateBatchLocked(specPromoted);
+      } catch (...) {
+        if (split.missBatch) readers->stop(*split.missBatch);
+        split = {};
+        throw;
+      }
+      for (const PendingRead &it : specPromoted) writeSlotTableLocked(it.layer, it.expert, encodedSlotLocked(it.slot));
+    }
+  }
+
+  // Bit-exact Split Load Phase 2 (runs concurrently with resident hitTileDescs on GPU):
+  // finishes async NVMe reads + any in-flight spec copies, validates, and plans next guesses.
+  void finishSplitLoad(uint32_t layer, uint32_t rows, const ops::LatentGuess &guess) {
+    const std::lock_guard lock(mutex);
+    if (!split.active || split.layer != layer) throw std::logic_error("finishSplitLoad without matching planSplitLoad");
+    auto st = std::move(split);
+    split = {};
+    uint64_t moved = 0;
+    if (st.missBatch) {
+      readers->finish(*st.missBatch);
+      moved = st.missBytes ? st.missBytes->load(std::memory_order_relaxed) : 0;
+      totalReadBytes.fetch_add(moved, std::memory_order_relaxed);
+      validateBatchLocked(st.missReads, st.missBatch->failure());
+    }
+    if (!st.specCopies.empty()) {
+      std::vector<PendingRead> specDone, specRetry;
+      for (auto &sc : st.specCopies) {
+        while (!st.specBatch->ended(sc.batchIdx)) std::this_thread::yield();
+        if (!st.specBatch->failed(sc.batchIdx) && sc.buf->ok.load(std::memory_order_acquire)) {
+          std::memcpy(slotPointerLocked(sc.slot), sc.buf->data.data() + sc.buf->inPage, LATENT_EXPERT_SLOT_BYTES);
+          specDone.push_back({sc.layer, sc.expert, sc.slot});
+          ++st.prefetchedHits;
+        } else {
+          specRetry.push_back({sc.layer, sc.expert, sc.slot});
+        }
+      }
+      for (auto &b : st.specKeepAlive) recycleSpecBufLocked(std::move(b));
+      if (!specDone.empty()) validateBatchLocked(specDone);
+      if (!specRetry.empty()) {
+        std::atomic<uint64_t> rbytes{0};
+        const auto retry = readers->runBatch(specRetry.size(), [&](size_t i) {
+          rbytes.fetch_add(readExpertIntoSlot(layers[specRetry[i].layer][specRetry[i].expert],
+                                              slotPointerLocked(specRetry[i].slot)),
+                           std::memory_order_relaxed);
+        });
+        const uint64_t rb = rbytes.load(std::memory_order_relaxed);
+        totalReadBytes.fetch_add(rb, std::memory_order_relaxed);
+        moved += rb;
+        validateBatchLocked(specRetry, retry->failure());
+      }
+    }
+    const uint64_t specMoved = aheadReadBytes[1].exchange(0, std::memory_order_relaxed);
+    {
+      const std::lock_guard sl(statsMutex);
+      uses[1].loads += 1;
+      uses[1].routed += st.distinctCount;
+      uses[1].read += st.missReads.size() + st.prefetchedHits;
+      uses[1].prefetched += st.prefetchedHits;
+      uses[1].readAhead += st.prefetchedHits;
+      uses[1].readBytes += moved + specMoved;
+    }
+    if (guess.perRow && rows <= ops::kLatentGuessRows && guess.layer < numLayers && guess.layer != layer)
+      planSpecLocked(guess, rows);
     publishStatsLocked();
   }
 
   void startAhead() {
     const std::lock_guard lock(mutex);
-    if (failed || released || pendingAhead.items.empty()) return;
-    if (activeAhead.batch) stopAheadLocked();
-    activeAhead.layer = pendingAhead.layer;
-    activeAhead.items = std::move(pendingAhead.items);
-    activeAhead.usePrefill = pendingAhead.usePrefill;
-    pendingAhead = {};
-    const size_t count = activeAhead.items.size();
-    const size_t useIdx = activeAhead.usePrefill ? 0 : 1;
-    // Snapshot raw pointers (chunks stay live throughout the command and
-    // stopAheadLocked waits for readers before any chunk shrinks/releases).
-    std::vector<std::pair<const PlannedSource *, uint8_t *>> targets;
-    targets.reserve(count);
-    for (const PendingRead &req : activeAhead.items)
-      targets.emplace_back(&layers[req.layer][req.expert], slotPointerLocked(req.slot));
-    activeAhead.batch = readers->start(
-        count,
-        [this, targets = std::move(targets), useIdx](size_t idx) {
-          const uint64_t bytes = readExpertIntoSlot(*targets[idx].first, targets[idx].second);
-          totalReadBytes.fetch_add(bytes, std::memory_order_relaxed);
-          aheadReadBytes[useIdx].fetch_add(bytes, std::memory_order_relaxed);
-        },
-        activeAhead.usePrefill ? readers->readers() : std::min(readers->readers(), guessReaders()));
+    if (failed || released) return;
+    if (!pendingAhead.items.empty()) {
+      if (activeAhead.batch) retireAheadBatchLocked(false);
+      activeAhead.layer = pendingAhead.layer;
+      activeAhead.items = std::move(pendingAhead.items);
+      activeAhead.usePrefill = pendingAhead.usePrefill;
+      pendingAhead = {};
+      const size_t count = activeAhead.items.size();
+      const size_t useIdx = activeAhead.usePrefill ? 0 : 1;
+      std::vector<std::pair<const PlannedSource *, uint8_t *>> targets;
+      targets.reserve(count);
+      for (const PendingRead &req : activeAhead.items)
+        targets.emplace_back(&layers[req.layer][req.expert], slotPointerLocked(req.slot));
+      activeAhead.batch = readers->start(
+          count,
+          [this, targets = std::move(targets), useIdx](size_t idx) {
+            const uint64_t bytes = readExpertIntoSlot(*targets[idx].first, targets[idx].second);
+            totalReadBytes.fetch_add(bytes, std::memory_order_relaxed);
+            aheadReadBytes[useIdx].fetch_add(bytes, std::memory_order_relaxed);
+          },
+          readers->readers());
+      return;
+    }
+    if (!pendingSpec.items.empty()) {
+      if (activeSpec.batch) {
+        readers->stop(*activeSpec.batch);
+        activeSpec.batch.reset();
+        for (auto &b : activeSpec.items) recycleSpecBufLocked(std::move(b));
+        activeSpec.items.clear();
+      }
+      activeSpec.items = std::move(pendingSpec.items);
+      pendingSpec.items.clear();
+      const size_t count = activeSpec.items.size();
+      std::vector<std::pair<const PlannedSource *, std::shared_ptr<SpecBuf>>> targets;
+      targets.reserve(count);
+      for (const auto &b : activeSpec.items) targets.emplace_back(&layers[b->layer][b->expert], b);
+      activeSpec.batch = readers->start(
+          count,
+          [this, targets = std::move(targets)](size_t idx) {
+            const PlannedSource &src = *targets[idx].first;
+            SpecBuf &dst = *targets[idx].second;
+            uint64_t bytes = 0;
+            if (src.contiguous && !src.mixed && !src.isGguf) {
+              src.raw.w1Codes->file->readFile(src.alignedStart, {dst.data.data(), src.readLen});
+              dst.inPage = src.inPage;
+              bytes = src.readLen;
+            } else {
+              bytes = readExpertIntoSlot(src, dst.data.data());
+              dst.inPage = 0;
+            }
+            dst.ok.store(true, std::memory_order_release);
+            totalReadBytes.fetch_add(bytes, std::memory_order_relaxed);
+            aheadReadBytes[1].fetch_add(bytes, std::memory_order_relaxed);
+          },
+          std::min(readers->readers(), guessReaders()));
+    }
+  }
+
+  metal::MetalBuffer borrowLocked(uint64_t bytes) {
+    if (!plan.hasLent || released) return {};
+    const uint64_t aligned = (borrowedBytes + kHostPageBytes - 1u) & ~(kHostPageBytes - 1u);
+    const uint64_t total = chunks[plan.lentChunk].sizeBytes();
+    if (aligned > total || bytes > total - aligned) return {};
+    borrowedBytes = aligned + bytes;
+    return backend.view(chunks[plan.lentChunk], aligned, bytes);
+  }
+
+  void lendLocked(bool toExperts) {
+    if (!plan.hasLent || released || failed || backend.commandInFlight()) return;
+    if (lendingState.load(std::memory_order_relaxed) == toExperts) return;
+    stopAheadLocked();
+    if (toExperts) {
+      lendingState.store(true, std::memory_order_release);
+      liveChunkCount = allocatedChunkCount;
+      const uint32_t newSlots = liveSlotsLocked();
+      recycler.resize(newSlots);
+      owners.resize(newSlots);
+      rebuildLiveChunksLocked();
+      publishStatsLocked();
+    } else {
+      const uint32_t floorSlots = plan.firstSlot[plan.floorChunks];
+      if (liveChunkCount > plan.floorChunks) {
+        recycler.compact(
+            floorSlots,
+            [this](uint32_t slot) { clearOwnerLocked(slot); },
+            [this](uint32_t from, uint32_t to) {
+              std::memcpy(slotPointerLocked(to), slotPointerLocked(from), LATENT_EXPERT_SLOT_BYTES);
+              const SlotOwner o = owners[from];
+              owners[from] = {};
+              owners[to] = o;
+              if (o.valid()) writeSlotTableLocked(o.layer, o.expert, encodedSlotLocked(to));
+            });
+        owners.resize(floorSlots);
+        liveChunkCount = plan.floorChunks;
+      }
+      lendingState.store(false, std::memory_order_release);
+      rebuildLiveChunksLocked();
+      publishStatsLocked();
+    }
   }
 
   uint64_t shrinkToLocked(uint32_t targetChunks) {
     if (backend.commandInFlight()) return 0;
     stopAheadLocked();
-    if (released || failed || targetChunks >= liveChunkCount || targetChunks < plan.floorChunks) return 0;
-    const uint32_t newSlots = plan.firstSlot[targetChunks];
-    const uint32_t oldSlots = liveSlotsLocked();
-    recycler.compact(
-        newSlots,
-        [this](uint32_t slot) { clearOwnerLocked(slot); },
-        [this](uint32_t from, uint32_t to) {
-          std::memcpy(slotPointerLocked(to), slotPointerLocked(from), LATENT_EXPERT_SLOT_BYTES);
-          const SlotOwner o = owners[from];
-          owners[from] = {};
-          owners[to] = o;
-          if (o.valid()) writeSlotTableLocked(o.layer, o.expert, encodedSlotLocked(to));
-        });
-    owners.resize(newSlots);
-    for (uint32_t c = targetChunks; c < liveChunkCount; ++c) chunks[c] = {};
-    const uint32_t dropped = liveChunkCount - targetChunks;
-    liveChunkCount = targetChunks;
+    const uint32_t minAlloc = plan.hasLent ? plan.floorChunks + 1u : plan.floorChunks;
+    const uint32_t clamped = std::max(targetChunks, minAlloc);
+    if (released || failed || clamped >= allocatedChunkCount) return 0;
+    const uint32_t newAllocSlots = plan.firstSlot[clamped];
+    const uint32_t oldAllocSlots = plan.firstSlot[allocatedChunkCount];
+    if (liveChunkCount > clamped) {
+      recycler.compact(
+          newAllocSlots,
+          [this](uint32_t slot) { clearOwnerLocked(slot); },
+          [this](uint32_t from, uint32_t to) {
+            std::memcpy(slotPointerLocked(to), slotPointerLocked(from), LATENT_EXPERT_SLOT_BYTES);
+            const SlotOwner o = owners[from];
+            owners[from] = {};
+            owners[to] = o;
+            if (o.valid()) writeSlotTableLocked(o.layer, o.expert, encodedSlotLocked(to));
+          });
+      owners.resize(newAllocSlots);
+      liveChunkCount = clamped;
+    }
+    for (uint32_t c = clamped; c < allocatedChunkCount; ++c) chunks[c] = {};
+    const uint32_t dropped = allocatedChunkCount - clamped;
+    allocatedChunkCount = clamped;
     shrinks += dropped;
     rebuildLiveChunksLocked();
     publishStatsLocked();
-    return uint64_t{oldSlots - newSlots} * LATENT_EXPERT_SLOT_STRIDE;
+    return uint64_t{oldAllocSlots - newAllocSlots} * LATENT_EXPERT_SLOT_STRIDE;
   }
 
   metal::AllocationResult growOneLocked(const metal::AllocationAdmission &admit) {
     if (backend.commandInFlight()) return {};
     stopAheadLocked();
-    if (released || failed || liveChunkCount >= plan.slotsPerChunk.size()) return {};
-    const uint32_t nextChunk = liveChunkCount;
+    if (released || failed || allocatedChunkCount >= plan.slotsPerChunk.size()) return {};
+    const uint32_t nextChunk = allocatedChunkCount;
     const uint64_t chunkBytes = uint64_t{plan.slotsPerChunk[nextChunk]} * LATENT_EXPERT_SLOT_STRIDE;
     metal::MetalBuffer buf;
     const auto res = admit(chunkBytes, [&] {
@@ -846,10 +1398,13 @@ struct LatentExpertStore::Impl final {
     });
     if (!res) return res;
     chunks[nextChunk] = std::move(buf);
-    liveChunkCount = nextChunk + 1;
-    const uint32_t newSlots = liveSlotsLocked();
-    recycler.resize(newSlots);
-    owners.resize(newSlots);
+    allocatedChunkCount = nextChunk + 1;
+    if (!plan.hasLent || lendingState.load(std::memory_order_relaxed)) {
+      liveChunkCount = allocatedChunkCount;
+      const uint32_t newSlots = liveSlotsLocked();
+      recycler.resize(newSlots);
+      owners.resize(newSlots);
+    }
     ++regrows;
     rebuildLiveChunksLocked();
     publishStatsLocked();
@@ -922,8 +1477,16 @@ LatentExpertStore::LatentExpertStore(metal::MetalBackend &backend,
   auto readers = options.readers ? std::move(options.readers) : std::make_shared<SsdReaders>(kSsdReaders);
   const uint32_t prefillLayers = options.prefillLayers ? std::min<uint32_t>(options.prefillLayers, planned.size())
                                                        : static_cast<uint32_t>(planned.size());
-  const uint32_t aheadMinRows = options.prefillAheadMinRows ? options.prefillAheadMinRows : 1024u;
-  const uint32_t aheadMinDistinct = options.prefillAheadMinDistinct ? options.prefillAheadMinDistinct : 416u;
+  // SPLASH_NANO_PREFILL_AHEAD_ROWS=<n>: the shortest prompt chunk whose next layer is read ahead (1024 without it). A
+  // chunk of 128 rows already routes to some 470 of a layer's 512 experts.
+  uint32_t aheadMinRows = options.prefillAheadMinRows ? options.prefillAheadMinRows : 1024u;
+  uint32_t aheadMinDistinct = options.prefillAheadMinDistinct ? options.prefillAheadMinDistinct : 416u;
+  if (const char *text = std::getenv("SPLASH_NANO_PREFILL_AHEAD_ROWS"); text && *text) {
+    if (const long value = std::strtol(text, nullptr, 10); value > 0) {
+      aheadMinRows = static_cast<uint32_t>(std::clamp<long>(value, 32, 8192));
+      if (aheadMinRows < 1024u) aheadMinDistinct = std::min(aheadMinDistinct, 256u);
+    }
+  }
   ChunkPlan plan =
       buildChunkPlan(static_cast<uint32_t>(planned.size()), options, backend.capabilities().maxBufferLengthBytes);
   impl_ = std::make_shared<Impl>(backend, std::move(planned), std::move(sourcesOwner), std::move(readers),
@@ -964,6 +1527,35 @@ void LatentExpertStore::addLoad(metal::CommandGraph &graph, uint32_t layer, uint
       std::move(timed), gpu, std::move(then), beside, std::move(writes));
 }
 
+void LatentExpertStore::addSplitLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows,
+                                     const metal::MetalBuffer &tileDescs, const metal::MetalBuffer &hitTileDescs,
+                                     const metal::MetalBuffer &missTileDescs, const std::function<void()> &besidePlan,
+                                     const std::function<void()> &besideFinish, const ops::LatentGuess &guess) const {
+  if (layer >= impl_->numLayers) throw std::out_of_range("latent expert store layer out of range");
+  // The two steps are timed as the one load they are: picked up after routing, at work until the misses are read
+  // (the mixer and shared FFN run beside it, as beside an unsplit load), and resumed by the GPU after that.
+  auto span = std::make_shared<metal::HostStepTiming>();
+  auto timedPlan = [span](const metal::HostStepTiming &t) { *span = t; };
+  auto timedFinish = [impl = impl_, span](const metal::HostStepTiming &t) {
+    const auto ns = [](double s) { return uint64_t(std::max(0.0, s) * 1e9); };
+    const double work = span->workSeconds + span->resumeSeconds + t.pickupSeconds + t.workSeconds;
+    const std::lock_guard sl(impl->statsMutex);
+    impl->stepTimes[1].pickup.add(ns(span->pickupSeconds));
+    impl->stepTimes[1].work.add(ns(work));
+    impl->stepTimes[1].resume.add(ns(t.resumeSeconds));
+  };
+  std::vector<metal::MetalBuffer> planWrites{impl_->slotTables[layer], hitTileDescs, missTileDescs};
+  graph.host(
+      [impl = impl_, layer, rows, tileDescs, hitTileDescs, missTileDescs] {
+        impl->planSplitLoad(layer, rows, tileDescs, hitTileDescs, missTileDescs);
+      },
+      std::move(timedPlan), metal::HostStepGpu::Idle, {}, besidePlan, std::move(planWrites));
+  auto then = [impl = impl_] { impl->startAhead(); };
+  graph.host(
+      [impl = impl_, layer, rows, guess] { impl->finishSplitLoad(layer, rows, guess); },
+      std::move(timedFinish), metal::HostStepGpu::Awake, std::move(then), besideFinish, {});
+}
+
 metal::MetalBuffer LatentExpertStore::slotTable(uint32_t layer) const {
   if (layer >= impl_->numLayers) throw std::out_of_range("latent expert store layer out of range");
   return impl_->slotTables[layer];
@@ -986,6 +1578,8 @@ void LatentExpertStore::release() {
   if (impl_->released) return;
   for (auto &c : impl_->chunks) c = {};
   impl_->liveChunkCount = 0;
+  impl_->allocatedChunkCount = 0;
+  impl_->lendingState.store(false, std::memory_order_release);
   impl_->liveChunkList = std::make_shared<std::vector<metal::MetalBuffer>>();
   impl_->recycler.reset();
   for (auto &o : impl_->owners) o = {};
@@ -999,17 +1593,20 @@ void LatentExpertStore::release() {
 bool LatentExpertStore::restore(const metal::AllocationAdmission &admit) {
   const std::lock_guard lock(impl_->mutex);
   if (!impl_->released) return true;
-  const uint64_t floorArena = uint64_t{impl_->plan.floorSlots} * LATENT_EXPERT_SLOT_STRIDE;
-  std::vector<metal::MetalBuffer> restored(impl_->plan.floorChunks);
+  const uint32_t minAlloc = impl_->plan.hasLent ? impl_->plan.floorChunks + 1u : impl_->plan.floorChunks;
+  const uint64_t floorArena = uint64_t{impl_->plan.firstSlot[minAlloc]} * LATENT_EXPERT_SLOT_STRIDE;
+  std::vector<metal::MetalBuffer> restored(minAlloc);
   const auto res = admit(floorArena, [&] {
-    for (uint32_t c = 0; c < impl_->plan.floorChunks; ++c) {
+    for (uint32_t c = 0; c < minAlloc; ++c) {
       restored[c] = impl_->backend.allocateBuffer(uint64_t{impl_->plan.slotsPerChunk[c]} * LATENT_EXPERT_SLOT_STRIDE,
                                                   metal::BufferStorage::Shared, "latent expert floor");
     }
   });
   if (!res) throw metal::MetalAllocationError("latent expert floor restore", res.failure);
-  for (uint32_t c = 0; c < impl_->plan.floorChunks; ++c) impl_->chunks[c] = std::move(restored[c]);
+  for (uint32_t c = 0; c < minAlloc; ++c) impl_->chunks[c] = std::move(restored[c]);
+  impl_->allocatedChunkCount = minAlloc;
   impl_->liveChunkCount = impl_->plan.floorChunks;
+  impl_->lendingState.store(false, std::memory_order_release);
   impl_->recycler.resize(impl_->plan.floorSlots);
   impl_->recycler.reset();
   impl_->owners.assign(impl_->plan.floorSlots, {});
@@ -1025,15 +1622,31 @@ bool LatentExpertStore::restore(const metal::AllocationAdmission &admit) {
 
 uint64_t LatentExpertStore::releaseAboveFloor() {
   const std::lock_guard lock(impl_->mutex);
-  if (impl_->liveChunkCount <= impl_->plan.floorChunks) return 0;
-  return impl_->shrinkToLocked(impl_->liveChunkCount - 1u);
+  const uint32_t minAlloc = impl_->plan.hasLent ? impl_->plan.floorChunks + 1u : impl_->plan.floorChunks;
+  if (impl_->allocatedChunkCount <= minAlloc) return 0;
+  return impl_->shrinkToLocked(impl_->allocatedChunkCount - 1u);
 }
 
 uint64_t LatentExpertStore::releaseToFloor() {
   const std::lock_guard lock(impl_->mutex);
-  return impl_->shrinkToLocked(impl_->plan.floorChunks);
+  if (impl_->plan.hasLent) impl_->lendLocked(false);
+  const uint32_t minAlloc = impl_->plan.hasLent ? impl_->plan.floorChunks + 1u : impl_->plan.floorChunks;
+  return impl_->shrinkToLocked(minAlloc);
 }
 
+metal::MetalBuffer LatentExpertStore::borrow(uint64_t bytes) const {
+  const std::lock_guard lock(impl_->mutex);
+  return impl_->borrowLocked(bytes);
+}
+
+void LatentExpertStore::lend(bool toExperts) {
+  const std::lock_guard lock(impl_->mutex);
+  impl_->lendLocked(toExperts);
+}
+
+bool LatentExpertStore::lending() const noexcept {
+  return impl_->lendingState.load(std::memory_order_acquire);
+}
 metal::AllocationResult LatentExpertStore::growTowardCap(const metal::AllocationAdmission &admit) {
   const std::lock_guard lock(impl_->mutex);
   return impl_->growOneLocked(admit);

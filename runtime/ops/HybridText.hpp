@@ -45,14 +45,16 @@ struct ExpertMatrix final {
   metal::MetalBuffer codes, scales;
 };
 
-// What a decode step guesses another layer will route, for its missing experts to be read while this one runs: for each
-// row LATENT_ROUTES experts, best first, of which the first `perRow` are read ahead. It never changes what is computed.
+// What a decode step guesses future routed layer(s) will route, for missing
+// experts to be read while this layer runs: for each row LATENT_ROUTES experts,
+// best first, of which the first `perRow` are read ahead. Never changes output.
 struct LatentGuess final {
   metal::MetalBuffer routes;
   uint32_t layer = 0, perRow = 0;
+  metal::MetalBuffer routes2{};
+  uint32_t layer2 = 0, perRow2 = 0;
 };
 inline constexpr uint32_t kLatentGuessRows = 8;
-
 // Streamed MXFP4 routed expert store interface (implemented by
 // model::LatentExpertStore). Keeps runtime/ops free of model dependencies.
 class LatentExpertStream {
@@ -61,10 +63,16 @@ public:
   virtual void addLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, bool isPrefill,
                        const metal::MetalBuffer &routes, const metal::MetalBuffer &tileDescs,
                        const std::function<void()> &beside = {}, const LatentGuess &guess = {}) const = 0;
+  virtual void addSplitLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows,
+                            const metal::MetalBuffer &tileDescs, const metal::MetalBuffer &,
+                            const metal::MetalBuffer &, const std::function<void()> &besidePlan,
+                            const std::function<void()> &besideFinish, const LatentGuess &guess = {}) const {
+    addLoad(graph, layer, rows, false, {}, tileDescs, besidePlan, guess);
+    if (besideFinish) besideFinish();
+  }
   [[nodiscard]] virtual metal::MetalBuffer slotTable(uint32_t layer) const = 0;
   [[nodiscard]] virtual std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const = 0;
 };
-
 struct LatentWeights final {
   TextMatrix gate, down, up;
   metal::MetalBuffer bias, norm;
@@ -104,7 +112,10 @@ struct SparseHistory final {
 // layer's residuals in place. The routed path's input survives the mixer.
 class HybridText final {
 public:
-  HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context);
+  using ScratchAllocator = std::function<metal::MetalBuffer(uint64_t bytes)>;
+  HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context, ScratchAllocator borrow = {});
+  // Re-zeros the 64 guard rows beyond groupedLatent_ and expertHidden_ after borrowed memory held experts.
+  void zeroGuardRows() const noexcept;
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const metal::MetalBuffer &table,
              uint32_t rows) const;
   void read(metal::CommandGraph &graph, const WideReader &reader, const metal::MetalBuffer &out, uint32_t rows) const;
@@ -132,6 +143,9 @@ public:
   void dense(metal::CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const;
   void routedPrepare(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
   void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
+  void routedExecuteDescs(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows,
+                          const metal::MetalBuffer &descs) const;
+  void routedCombine(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
   void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
   // A measurement's (SPLASH_NANO_ROUTES=<file>): guess `which` of a decode step, what `weights`' router says of the
   // residuals as they stand now, read by `reader`; then record a visit's routes with the guesses made at it. Neither
@@ -143,11 +157,20 @@ public:
   void recordRoutes(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, uint32_t guesses) const;
   // SPLASH_NANO_AHEAD=<n>: how many experts a row a decode step reads ahead for its next routed layer; 0, none.
   [[nodiscard]] static uint32_t aheadPerRow() noexcept;
+  // SPLASH_NANO_AHEAD_L2=<n>: optional 2-layers-ahead guess count per row (0 = off).
+  [[nodiscard]] static uint32_t aheadL2PerRow() noexcept;
+  // SPLASH_NANO_SPLIT=1: overlap resident expert GPU execution with NVMe miss reads (bit-exact).
+  [[nodiscard]] static bool splitEnabled() noexcept;
   // What `weights`' router, `layer` of the store, chooses from the residuals as they stand now, read by `reader`.
   [[nodiscard]] LatentGuess foretell(metal::CommandGraph &graph, const WideReader &reader, const LatentWeights &weights,
                                      uint32_t rows) const;
+  [[nodiscard]] LatentGuess foretell2(metal::CommandGraph &graph, const WideReader &reader1,
+                                      const LatentWeights &weights1, const WideReader *reader2,
+                                      const LatentWeights *weights2, uint32_t rows) const;
   [[nodiscard]] const metal::MetalBuffer &routesBuffer() const noexcept { return routes_; }
   [[nodiscard]] const metal::MetalBuffer &tileDescsBuffer() const noexcept { return tileDescs_; }
+  [[nodiscard]] const metal::MetalBuffer &hitTileDescsBuffer() const noexcept { return hitTileDescs_; }
+  [[nodiscard]] const metal::MetalBuffer &missTileDescsBuffer() const noexcept { return missTileDescs_; }
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,
                  uint32_t offset, uint32_t rows, SparsePass pass = SparsePass::Target) const;
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,
@@ -200,9 +223,9 @@ private:
   metal::MetalBackend &backend_;
   DenseLinear linear_;
   uint32_t capacity_, context_;
-  metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
-      expertHidden_, expertOut_, routedOut_, unpacked_;
-  metal::MetalBuffer guessNorm_, guessLogits_, guessRoutes_, guessScales_;
+  metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, hitTileDescs_, missTileDescs_,
+      groupedLatent_, scales_, expertHidden_, expertOut_, routedOut_, unpacked_;
+  metal::MetalBuffer guessNorm_, guessLogits_, guessRoutes_, guessRoutes2_, guessScales_;
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
   metal::MetalBuffer selectScratch_, mqaPartials_, mqaMeta_;
 };

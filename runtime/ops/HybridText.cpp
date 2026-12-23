@@ -42,24 +42,30 @@ uint32_t mqaSplitCount(uint32_t maxKeys, uint32_t rows) noexcept {
 }
 }
 
-HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context)
+HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context, ScratchAllocator borrow)
     : backend_(backend), linear_(backend.capabilities()), capacity_(rows), context_(context) {
   if (!rows || rows > 8192 || !context || context > 1048576)
     throw std::invalid_argument("invalid hybrid workspace");
+  const auto perm = [&](uint64_t size) {
+    return backend.allocateBuffer(size, metal::BufferStorage::Shared, "hybrid text permanent");
+  };
   const auto bytes = [&](uint64_t size) {
+    if (borrow) {
+      if (metal::MetalBuffer view = borrow(size)) return view;
+    }
     return backend.allocateBuffer(size, metal::BufferStorage::Shared, "hybrid text scratch");
   };
   auto matrix = [&](uint64_t width) { return bytes(width * DenseLinear::paddedRows(rows) * 2); };
   constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS;
   const uint32_t count = (context + page - 1) / page;
-  pages = bytes(count * 4);
+  pages = perm(count * 4);
   for (uint32_t i = 0; i < count; ++i) static_cast<uint32_t *>(pages.contents())[i] = i;
   streams = bytes(uint64_t{rows} * 3 * WIDE_WIDTH * 4);
   input = matrix(WIDE_WIDTH);
   prediction = matrix(WIDE_WIDTH);
   shortcut = matrix(WIDE_WIDTH);
   update = matrix(WIDE_WIDTH);
-  zeros_ = bytes(GDP_PACKED_WIDTH * 2);
+  zeros_ = perm(GDP_PACKED_WIDTH * 2);
   std::fill_n(static_cast<uint16_t *>(zeros_.contents()), GDP_PACKED_WIDTH, uint16_t{});
   // Mixer, shared FFN and expert projections execute in sequence. Routing
   // can overlap the mixer, but only touches its own logits, IDs and latent.
@@ -79,14 +85,21 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   logits_ = bytes(rows * LATENT_EXPERTS * 4);
   if (routesFile() || aheadPerRow()) {
     static_assert(guessRows == kLatentGuessRows);
-    guessNorm_ = bytes(uint64_t{WIDE_WIDTH} * DenseLinear::paddedRows(guessRows) * 2);
-    guessLogits_ = bytes(uint64_t{guessCount} * guessRows * LATENT_EXPERTS * 4);
-    guessRoutes_ = bytes(uint64_t{guessRows} * LATENT_ROUTES * 4);
-    guessScales_ = bytes(uint64_t{guessRows} * LATENT_ROUTES * 4);
+    guessNorm_ = perm(uint64_t{WIDE_WIDTH} * DenseLinear::paddedRows(guessRows) * 2);
+    guessLogits_ = perm(uint64_t{guessCount} * guessRows * LATENT_EXPERTS * 4);
+    guessRoutes_ = perm(uint64_t{guessRows} * LATENT_ROUTES * 4);
+    if (aheadL2PerRow()) guessRoutes2_ = perm(uint64_t{guessRows} * LATENT_ROUTES * 4);
+    guessScales_ = perm(uint64_t{guessRows} * LATENT_ROUTES * 4);
   }
   routes_ = bytes(rows * LATENT_ROUTES * 4);
   grouped_ = bytes(uint64_t{rows} * LATENT_ROUTES * 4);
-  tileDescs_ = bytes((2 + uint64_t{rows} * LATENT_ROUTES / 4 + LATENT_EXPERTS) * 16);
+  const uint64_t tileDescBytes = (2 + uint64_t{rows} * LATENT_ROUTES / 4 + LATENT_EXPERTS) * 16;
+  tileDescs_ = bytes(tileDescBytes);
+  if (splitEnabled()) {
+    const uint64_t splitDescBytes = (2 + uint64_t{kLatentGuessRows} * LATENT_ROUTES) * 16;
+    hitTileDescs_ = perm(splitDescBytes);
+    missTileDescs_ = perm(splitDescBytes);
+  }
   groupedLatent_ = backend.view(packed, packedBytes - routeBytes, routeBytes + guard);
   expertOut_ = backend.view(packed, 0, routeBytes);
   routedOut_ = backend.view(packed, 0, padded * WIDE_WIDTH * 2);
@@ -114,10 +127,7 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   };
   const uint64_t deltaOutputStart = offset;
   delta.output = temporary(padded * GDP_OUTPUT * 2);
-  std::fill_n(static_cast<uint16_t *>(groupedLatent_.contents()) + uint64_t{rows} * LATENT_ROUTES * LATENT_WIDTH,
-              uint64_t{64} * LATENT_WIDTH, uint16_t{});
-  std::fill_n(static_cast<uint16_t *>(expertHidden_.contents()) + uint64_t{rows} * LATENT_ROUTES * LATENT_HIDDEN,
-              uint64_t{64} * LATENT_HIDDEN, uint16_t{});
+  zeroGuardRows();
   // A mixer runs either delta or sparse attention. Each finishes before
   // expert expansion, including when a host step runs alongside the mixer.
   offset = 0;
@@ -137,6 +147,13 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   const uint64_t mqaSlots = uint64_t{std::min<uint32_t>(rows, 16u)} * SPARSE_MQA_MAX_SPLITS;
   mqaPartials_ = bytes(mqaSlots * SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH * 4);
   mqaMeta_ = bytes(mqaSlots * SPARSE_QUERY_HEADS * 8);
+}
+
+void HybridText::zeroGuardRows() const noexcept {
+  std::fill_n(static_cast<uint16_t *>(groupedLatent_.contents()) + uint64_t{capacity_} * LATENT_ROUTES * LATENT_WIDTH,
+              uint64_t{64} * LATENT_WIDTH, uint16_t{});
+  std::fill_n(static_cast<uint16_t *>(expertHidden_.contents()) + uint64_t{capacity_} * LATENT_ROUTES * LATENT_HIDDEN,
+              uint64_t{64} * LATENT_HIDDEN, uint16_t{});
 }
 
 void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
@@ -496,6 +513,23 @@ uint32_t HybridText::aheadPerRow() noexcept {
   return count;
 }
 
+uint32_t HybridText::aheadL2PerRow() noexcept {
+  static const uint32_t count = [] {
+    const char *text = std::getenv("SPLASH_NANO_AHEAD_L2");
+    const long value = text ? std::strtol(text, nullptr, 10) : 0;
+    return static_cast<uint32_t>(std::clamp<long>(value, 0, LATENT_ROUTES));
+  }();
+  return count;
+}
+
+bool HybridText::splitEnabled() noexcept {
+  static const bool on = [] {
+    const char *text = std::getenv("SPLASH_NANO_SPLIT");
+    return text && std::string_view(text) == "1";
+  }();
+  return on;
+}
+
 LatentGuess HybridText::foretell(CommandGraph &graph, const WideReader &reader, const LatentWeights &w,
                                  uint32_t rows) const {
   if (!guessRoutes_ || !rows || rows > guessRows) throw std::invalid_argument("invalid route guess");
@@ -503,6 +537,20 @@ LatentGuess HybridText::foretell(CommandGraph &graph, const WideReader &reader, 
   project(graph, w.gate, guessNorm_, guessLogits_, rows, true);
   graph.add("latent_routes", {guessLogits_, w.bias, guessRoutes_, guessScales_}, {rows, 1, 1}, {32, 1, 1});
   return {guessRoutes_, w.streamLayer, aheadPerRow()};
+}
+
+LatentGuess HybridText::foretell2(CommandGraph &graph, const WideReader &reader1, const LatentWeights &w1,
+                                  const WideReader *reader2, const LatentWeights *w2, uint32_t rows) const {
+  LatentGuess g = foretell(graph, reader1, w1, rows);
+  if (reader2 && w2 && aheadL2PerRow() && guessRoutes2_) {
+    read(graph, *reader2, guessNorm_, rows);
+    project(graph, w2->gate, guessNorm_, guessLogits_, rows, true);
+    graph.add("latent_routes", {guessLogits_, w2->bias, guessRoutes2_, guessScales_}, {rows, 1, 1}, {32, 1, 1});
+    g.routes2 = guessRoutes2_;
+    g.layer2 = w2->streamLayer;
+    g.perRow2 = aheadL2PerRow();
+  }
+  return g;
 }
 
 void HybridText::guess(CommandGraph &graph, uint32_t which, const WideReader &reader, const LatentWeights &w,
@@ -594,6 +642,31 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
                 {LATENT_WIDTH / 16, count, 1});
     }
   }
+  graph.add("latent_combine", {expertOut_, scales_, w.norm, latent_}, {rows, 1, 1});
+  if (rows <= 8 && w.up.inputs % 8 == 0) {
+    project(graph, w.up, latent_, update, rows, false, TextEpilogue::Add);
+  } else {
+    project(graph, w.up, latent_, routedOut_, rows);
+    graph.add("shared_routed_sum", {update, routedOut_}, {rows * WIDE_WIDTH / 256, 1, 1});
+  }
+}
+
+void HybridText::routedExecuteDescs(CommandGraph &graph, const LatentWeights &w, uint32_t rows,
+                                    const MetalBuffer &descs) const {
+  if (!w.stream || rows < 2 || rows > kLatentGuessRows)
+    throw std::invalid_argument("split routed execute requires streamed decode rows 2..8");
+  const uint32_t count = rows * LATENT_ROUTES;
+  auto slots = w.stream->slotTable(w.streamLayer);
+  auto chunks = w.stream->liveChunks();
+  graph.add("latent_expand_dedup_streamed", {latent_, slots, grouped_, descs, expertHidden_},
+            {LATENT_HIDDEN / 16, count, 1}, metal::IndirectGrid{descs, 0});
+  graph.addresses(chunks);
+  graph.add("latent_contract_dedup_streamed", {expertHidden_, std::move(slots), grouped_, descs, expertOut_},
+            {LATENT_WIDTH / 16, count, 1}, metal::IndirectGrid{descs, 16});
+  graph.addresses(std::move(chunks));
+}
+
+void HybridText::routedCombine(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
   graph.add("latent_combine", {expertOut_, scales_, w.norm, latent_}, {rows, 1, 1});
   if (rows <= 8 && w.up.inputs % 8 == 0) {
     project(graph, w.up, latent_, update, rows, false, TextEpilogue::Add);
