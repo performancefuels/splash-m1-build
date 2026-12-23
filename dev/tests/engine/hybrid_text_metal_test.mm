@@ -1654,7 +1654,7 @@ void streamedExperts(MetalBackend &backend) {
       for (const auto &view : borrowed) std::fill_n(bits(view), view.sizeBytes() / 2, uint16_t{0x7fc0});
     };
     grow();
-    require(!lent.lending() && lent.stats().slots == 512, "elastic slots are live beside a prompt's lent chunk");
+    require(!lent.lending() && lent.stats().slots == 512 + kElastic, "elastic slots are not live beside a prompt's lent chunk");
     lent.lend(true);
     require(lent.lending() && lent.stats().slots == 512 + kLent + kElastic, "lending did not add every slot");
     require(sameOn(ht, lent, 0, 4, false, wBase.bias, refL0R4), "a lending store's layer differs from resident");
@@ -1669,11 +1669,23 @@ void streamedExperts(MetalBackend &backend) {
               << " a tiled prompt chunk here\n";
     prompt.zeroGuardRows();
     require(sameOn(prompt, lent, 0, 131, true, wBase.bias, refL0R131), "a prompt after a picture differs from resident");
-    grow();
+    // The lent slots follow the elastic chunks': a chunk that comes or goes takes them back from the experts first.
     lent.lend(true);
-    require(sameOn(ht, lent, 1, 4, false, wBase.bias, refL1R4), "a regrown lending store's layer differs from resident");
+    require(lent.lending() && lent.stats().slots == 512 + kLent, "lending at the floor did not add the lent slots");
+    require(sameOn(ht, lent, 1, 4, false, wBase.bias, refL1R4), "a lending store at its floor differs from resident");
+    grow();
+    require(!lent.lending() && lent.stats().slots == 512 + kElastic, "growing left the lent chunk with the experts");
+    require(sameOn(ht, lent, 1, 4, false, wBase.bias, refL1R4), "a regrown store's layer differs from resident");
+    lent.lend(true);
+    require(lent.stats().slots == 512 + kLent + kElastic, "lending after growth did not add every slot");
+    require(sameOn(ht, lent, 1, 131, true, biasAll, refL1R131All), "a regrown lending store's layer differs from resident");
+    require(lent.releaseAboveFloor() == 8ull * LATENT_EXPERT_SLOT_STRIDE && !lent.lending() && lent.stats().slots == 520,
+            "releasing one chunk left the lent chunk with the experts");
+    require(sameOn(ht, lent, 0, 4, false, wBase.bias, refL0R4), "a shrunk store's layer differs from resident");
+    lent.lend(true);
+    require(sameOn(ht, lent, 1, 4, false, wBase.bias, refL1R4), "a lending store after a release differs from resident");
     lent.lend(false);
-    require(!lent.lending() && lent.stats().slots == 512, "the lent chunk did not come back for a prompt");
+    require(!lent.lending() && lent.stats().slots == 520, "the lent chunk did not come back for a prompt");
     poison();
     prompt.zeroGuardRows();
     require(sameOn(prompt, lent, 1, 256, true, wBase.bias, refL1R256), "a prompt after writing differs from resident");
