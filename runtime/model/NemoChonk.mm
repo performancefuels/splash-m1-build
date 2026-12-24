@@ -246,7 +246,9 @@ public:
     result.readout = reader("wide_residual_readout.", "norm.");
     result.output = trunkMatrix("output", NemoChonk::vocabulary, WIDE_WIDTH);
     if (!skipPredictor) {
-      result.draftOutput = draftHead("output", NemoChonk::vocabulary, WIDE_WIDTH);
+      const char *q8DraftEnv = std::getenv("SPLASH_NANO_Q8_DRAFT");
+      const bool skipDraftHead = storage_ && q8DraftEnv && std::string_view(q8DraftEnv) == "1";
+      if (!skipDraftHead) result.draftOutput = draftHead("output", NemoChonk::vocabulary, WIDE_WIDTH);
       const std::string p = "mtp_layers.0.";
       auto norm = [&](const std::string &name) { return tensor(name + ".weight", {WIDE_WIDTH}); };
       result.predictor = {norm("mtp_norm_e"), norm("mtp_norm_h"), trunkMatrix("mtp_linear", WIDE_WIDTH, 2 * WIDE_WIDTH),
@@ -867,7 +869,9 @@ public:
     result.readout = reader(target_, "hc_head_read.weight", "output_norm.weight");
     result.output = trunkMatrix(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH);
     if (hasPred) {
-      result.draftOutput = draftHead(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH);
+      const char *q8DraftEnv = std::getenv("SPLASH_NANO_Q8_DRAFT");
+      const bool skipDraftHead = storage_ && q8DraftEnv && std::string_view(q8DraftEnv) == "1";
+      if (!skipDraftHead) result.draftOutput = draftHead(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH);
       const std::string p = "blk.40.";
       auto norm = [&](const std::string &name) { return tensorBf16(*predFile, name, {WIDE_WIDTH}, 1u, WIDE_WIDTH); };
       result.predictor = {norm(p + "nextn.enorm.weight"),
@@ -2506,6 +2510,7 @@ struct NemoChonk::Impl final {
         verifyMetaPtr[p * 4 + 3] = P;
         std::memcpy(draftHidBase + uint64_t{p} * rowBytes, prevBase + uint64_t{item.lane} * rowBytes, rowBytes);
       }
+      const bool q8Draft = !weights.draftOutput.codes;
       auto *rowParamBase = static_cast<TextDraftRowParams *>(draftRowParams.contents());
       std::vector<ops::AttentionLane> predLanes;
       predLanes.reserve(P);
@@ -2521,12 +2526,17 @@ struct NemoChonk::Impl final {
           const uint64_t seed = item.options.seed + uint64_t{j} * 0x9e3779b97f4a7c15ULL;
           const bool sampled = item.options.invTemperature > 0.0f;
           anySampled = anySampled || sampled;
+          const float cutoff = sampled
+                                   ? (item.options.gpuFilterLogits ? item.options.filterCutoffOffset
+                                                                   : (-18.5f / item.options.invTemperature))
+                                   : 0.0f;
           rowParamBase[j * numLanes + p] = TextDraftRowParams{draftMask,
                                                               item.options.invTemperature,
                                                               static_cast<uint32_t>(seed & 0xffffffffULL),
                                                               static_cast<uint32_t>(seed >> 32),
                                                               sampled ? 1u : 0u,
-                                                              {0u, 0u, 0u}};
+                                                              cutoff,
+                                                              {0u, 0u}};
         }
         const uint32_t activeP = static_cast<uint32_t>(predLanes.size());
         draftStepActiveP[j] = activeP;
@@ -2539,7 +2549,49 @@ struct NemoChonk::Impl final {
                                   ? backend.view(batchDraftLogits, uint64_t{j} * numLanes * vocabulary * 4,
                                                  uint64_t{activeP} * vocabulary * 4)
                                   : MetalBuffer{};
-        if (activeP == 1) {
+        if (q8Draft) {
+          if (!anySampled) {
+            if (activeP == 1) {
+              const auto &rp = rowParamBase[j * numLanes];
+              auto head = weights.output;
+              const auto lateRows = batch[predOrder.front()].options.lateDraftRows;
+              if (j && lateRows) head.outputs = lateRows;
+              tx.projectArgmax(graph, head, tx.prediction, outIds, 1u, rp.allow_mask);
+            } else {
+              std::array<uint32_t, 8> masks{};
+              bool sameMask = true;
+              for (uint32_t p = 0; p < activeP; ++p) {
+                masks[p] = rowParamBase[j * numLanes + p].allow_mask;
+                if (masks[p] != masks[0]) sameMask = false;
+              }
+              tx.projectArgmax(graph, weights.output, tx.prediction, outIds, activeP, sameMask ? masks[0] : 0u, masks);
+            }
+          } else {
+            tx.project(graph, weights.output, tx.prediction, dLogits, activeP, true);
+            auto *dfPtr = static_cast<TextLogitsFilterRow *>(draftFilterRowParams.contents());
+            for (uint32_t p = 0; p < activeP; ++p) {
+              const auto &rp = rowParamBase[j * numLanes + p];
+              const bool sampled = rp.write_logits != 0u && rp.inv_temperature > 0.0f;
+              dfPtr[j * numLanes + p] =
+                  sampled ? TextLogitsFilterRow{rp.allow_mask, rp.inv_temperature, rp.cutoff_offset, 0u}
+                          : TextLogitsFilterRow{TEXT_ALLOW_ALL, 0.0f, 0.0f, 0u};
+              if (sampled) lanes[batch[predOrder[p]].lane].hasDraftFiltered = true;
+            }
+            const uint64_t rowOff = uint64_t{j} * numLanes;
+            auto dRows = backend.view(draftFilterRowParams, rowOff * sizeof(TextLogitsFilterRow),
+                                      uint64_t{activeP} * sizeof(TextLogitsFilterRow));
+            auto dSums = backend.view(draftFilterSummaries, rowOff * sizeof(TextLogitsSummary),
+                                      uint64_t{activeP} * sizeof(TextLogitsSummary));
+            auto dTg = backend.view(draftFilterTgSums, rowOff * TEXT_FILTER_GROUPS * 4,
+                                    uint64_t{activeP} * TEXT_FILTER_GROUPS * 4);
+            auto dCands = backend.view(draftFilterCandidates, rowOff * TEXT_MAX_CANDIDATES * sizeof(TextCandidate),
+                                       uint64_t{activeP} * TEXT_MAX_CANDIDATES * sizeof(TextCandidate));
+            auto rpView = backend.view(draftRowParams, rowOff * sizeof(TextDraftRowParams),
+                                       uint64_t{activeP} * sizeof(TextDraftRowParams));
+            tx.filterLogits(graph, dLogits, dRows, dSums, dTg, dCands, activeP, vocabulary);
+            tx.logitsGumbelArgmax(graph, dLogits, dSums, rpView, outIds, activeP, vocabulary);
+          }
+        } else if (activeP == 1) {
           const auto &rp = rowParamBase[j * numLanes];
           const uint64_t seed = uint64_t{rp.seed_lo} | (uint64_t{rp.seed_hi} << 32);
           // Keep the first guess full-sized. A miss there discards every later
@@ -2839,7 +2891,7 @@ struct NemoChonk::Impl final {
                           totalVerifyRows, vocabulary);
       }
     }
-    if (draftFilterMaxProp > 0) {
+    if (draftFilterMaxProp > 0 && weights.draftOutput.codes) {
       auto *dfPtr = static_cast<TextLogitsFilterRow *>(draftFilterRowParams.contents());
       const auto *rpBase = static_cast<const TextDraftRowParams *>(draftRowParams.contents());
       for (uint32_t j = 0; j < draftFilterMaxProp; ++j) {
@@ -3128,9 +3180,10 @@ std::optional<NemoFilteredLogits> NemoChonk::draftFiltered(uint32_t index, uint3
   const auto &s = static_cast<const TextLogitsSummary *>(impl_->draftFilterSummaries.contents())[row];
   const auto *tg =
       static_cast<const float *>(impl_->draftFilterTgSums.contents()) + uint64_t{row} * TEXT_FILTER_GROUPS;
+  const auto &fr = static_cast<const TextLogitsFilterRow *>(impl_->draftFilterRowParams.contents())[row];
   double sum = 0.0;
   for (uint32_t g = 0; g < TEXT_FILTER_GROUPS; ++g) sum += tg[g];
-  return NemoFilteredLogits{s.max_val, s.nonfinite != 0, s.overflow != 0, sum, {}};
+  return NemoFilteredLogits{s.max_val, s.nonfinite != 0, s.overflow != 0, sum, {}, fr.cutoff_offset};
 }
 
 void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex, bool copyLogits) {

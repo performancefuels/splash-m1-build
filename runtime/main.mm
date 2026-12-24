@@ -384,7 +384,13 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       std::filesystem::is_regular_file(resources.modelRoot / "target" / "params.json")) {
     constexpr uint64_t loan = 3ULL << 30;
     const auto cap = expertStreaming.memoryBytes;
-    expertStreaming.floorBytes = std::max(minExperts, cap - std::min(cap, loan));
+    uint64_t desiredFloor = cap - std::min(cap, loan);
+    if (const char *floorEnv = std::getenv("SPLASH_NANO_EXPERT_FLOOR"); floorEnv && *floorEnv) {
+      char *end = nullptr;
+      const unsigned long long parsed = std::strtoull(floorEnv, &end, 10);
+      if (end && !*end && parsed >= minExperts && parsed <= cap) desiredFloor = parsed;
+    }
+    expertStreaming.floorBytes = std::max(minExperts, desiredFloor);
     expertStreaming.visionAdmission = admit;
   }
   ResidentMemoryStart resident{.limitBytes = limit, .initialChargeBytes = charged, .admissionBytes = 0, .audit = {}};

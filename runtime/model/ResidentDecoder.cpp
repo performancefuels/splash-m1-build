@@ -441,7 +441,8 @@ struct ResidentDecoder::Sequence final {
       }
     }
     if (!std::isfinite(qBest) || !(qTotal > 0.0)) return {false, drawFrom(pDist)};
-    const double qCutoff = qBest - 18.5 * temp;
+    const double qCutoff = draftFiltered ? double(float(draftFiltered->maxVal + draftFiltered->cutoffOffset))
+                                         : (qBest - 18.5 * temp);
     auto qProb = [&](uint32_t id) -> double {
       if (!draftAllowed(id)) return 0.0;
       const double v = draftLogits[id];
@@ -560,7 +561,12 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
       smallExpertCache_(lanes == 1 && expertStreaming.memoryBytes &&
-                        expertStreaming.memoryBytes < totalExpertMemoryBytes() / 4 &&
+                        expertStreaming.memoryBytes <
+                            ([&] {
+                              const char *v = std::getenv("SPLASH_NANO_CAUTIOUS_MTP");
+                              const bool cautious = !v || !*v || std::string_view(v) != "0";
+                              return cautious ? totalExpertMemoryBytes() : (totalExpertMemoryBytes() / 4);
+                            }()) &&
                         backend.capabilities().isApple7Or8()),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
       model_(backend, directory, context, commandRows_, imagePatches, lanes, quantizeTrunk, expertStreaming,

@@ -1,12 +1,8 @@
-name: Metal libraries for 1.8.2-m1.0-nano (x64 pool)
+name: Metal libraries for 1.8.2-m1.0-nano-t3 (x64 pool)
 
-# The arm64 macOS pool did not take the full build (run 49563401443: "not acquired by Runner of type hosted ... due to
-# capacity constraints"). The Metal libraries are the one part the destination Mac cannot build: this compiles only
-# them, on the x64 macOS pools, to pair with the arm64 host and test binaries built there from the same commit. Metal
-# libraries hold AIR, which does not depend on the host CPU.
 on:
   push:
-    branches: [metal/1.8.2-m1.0-nano]
+    branches: [metal/1.8.2-m1.0-nano-t3]
   workflow_dispatch:
 
 permissions:
@@ -20,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26-intel, macos-15-intel]
+        runner: [macos-26-intel]
     steps:
       - uses: actions/checkout@v4
 
@@ -54,7 +50,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: metal-1.8.2-m1.0-nano-${{ matrix.runner }}
+          name: metal-1.8.2-m1.0-nano-t3-${{ matrix.runner }}
           path: |
             build/*.metallib
             build/engine-tests/*.metallib

@@ -1,4 +1,5 @@
 #include "model/SsdReaders.hpp"
+#include "AwakeClock.hpp"
 
 #include <pthread/qos.h>
 
@@ -9,6 +10,11 @@ namespace splash::model {
 
 bool SsdReaders::Batch::claim(size_t &index) noexcept {
   index = next_.fetch_add(1, std::memory_order_acq_rel);
+  if (index == 0 && index < count_) {
+    int64_t expected = 0;
+    startedNs_.compare_exchange_strong(expected, AwakeClock::now().time_since_epoch().count(),
+                                       std::memory_order_relaxed);
+  }
   return index < count_;
 }
 
@@ -22,12 +28,19 @@ void SsdReaders::Batch::end(size_t index, std::exception_ptr failure) {
   // halt() may lower the limit to the tasks taken after this check; it then
   // wakes the waiters itself.
   if (done != limit_.load(std::memory_order_acquire)) return;
+  endedNs_.store(AwakeClock::now().time_since_epoch().count(), std::memory_order_relaxed);
   if (done == count_ && ended_) ended_(*this);
   {
     const std::lock_guard lock(mutex_);
     endedReturned_ = done == count_;
   }
   changed_.notify_all();
+}
+
+uint64_t SsdReaders::Batch::elapsedNanoseconds() const noexcept {
+  const int64_t s = startedNs_.load(std::memory_order_relaxed);
+  const int64_t e = endedNs_.load(std::memory_order_relaxed);
+  return (s > 0 && e > s) ? static_cast<uint64_t>(e - s) : 0;
 }
 
 void SsdReaders::Batch::wait() {
@@ -56,7 +69,10 @@ std::exception_ptr SsdReaders::Batch::failure() const {
   return std::ranges::min(failures_, {}, [](const auto &failure) { return failure.first; }).second;
 }
 
-SsdReaders::SsdReaders(unsigned readers) {
+SsdReaders::SsdReaders(unsigned readers) : SsdReaders(readers, std::make_shared<std::atomic<unsigned>>(0)) {}
+
+SsdReaders::SsdReaders(unsigned readers, std::shared_ptr<std::atomic<unsigned>> sharedRunning)
+    : running_(std::move(sharedRunning)) {
   threads_.reserve(readers);
   try {
     for (unsigned reader = 0; reader < readers; ++reader) threads_.emplace_back([this] { readerLoop(); });
@@ -72,12 +88,22 @@ SsdReaders::SsdReaders(unsigned readers) {
 }
 
 SsdReaders::~SsdReaders() {
+  for (std::unique_ptr<SsdReaders> &ext : extPools_) ext.reset();
   {
     const std::lock_guard lock(mutex_);
     stopping_ = true;
   }
   wake_.notify_all();
   for (std::thread &thread : threads_) thread.join();
+}
+
+SsdReaders &SsdReaders::devicePool(uint32_t deviceId) {
+  if (deviceId == 0 || deviceId >= kMaxReaderDevices) return *this;
+  const std::lock_guard lock(extMutex_);
+  if (!extPools_[deviceId]) {
+    extPools_[deviceId] = std::unique_ptr<SsdReaders>(new SsdReaders(kExternalSsdReaders, running_));
+  }
+  return *extPools_[deviceId];
 }
 
 void SsdReaders::run(size_t count, const Task &task, Tally *tally) {
@@ -148,7 +174,87 @@ void SsdReaders::finish(Batch &batch) {
   else batch.wait();
 }
 
+std::shared_ptr<SsdReaders::Batch> SsdReaders::enqueueNow(size_t count, Task task, bool callerHelps) {
+  const std::shared_ptr<Batch> batch(new Batch(count, std::move(task), readers(), {}));
+  if (!count) return batch;
+  batch->startedNs_.store(AwakeClock::now().time_since_epoch().count(), std::memory_order_relaxed);
+  {
+    const std::lock_guard lock(mutex_);
+    now_.push_back(batch);
+    running_->fetch_add(1, std::memory_order_acq_rel);
+  }
+  const size_t left = batch->left();
+  const size_t wakeCount = callerHelps ? (left ? left - 1 : 0) : left;
+  if (wakeCount) wakeReaders(wakeCount);
+  return batch;
+}
+
+void SsdReaders::completeNow(const std::shared_ptr<Batch> &batch, bool callerHelps) {
+  if (!batch->count_) return;
+  if (callerHelps) work(batch, false);
+  batch->wait();
+  bool background;
+  {
+    const std::lock_guard lock(mutex_);
+    std::erase(now_, batch);
+    running_->fetch_sub(1, std::memory_order_acq_rel);
+    background = !background_.empty();
+  }
+  if (background) wake_.notify_all();
+}
+
+void SsdReaders::runStriped(size_t count, const std::function<uint32_t(size_t)> &deviceOf, const Task &task,
+                            std::span<uint64_t> deviceElapsedNs) {
+  if (!deviceElapsedNs.empty()) std::ranges::fill(deviceElapsedNs, uint64_t{0});
+  if (!count) return;
+  std::array<std::vector<size_t>, kMaxReaderDevices> buckets;
+  uint32_t activeMask = 0;
+  uint32_t soleDevice = 0;
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t d = deviceOf(i);
+    if (d >= kMaxReaderDevices) d = 0;
+    if (buckets[d].empty()) {
+      activeMask |= (1u << d);
+      soleDevice = d;
+    }
+    buckets[d].push_back(i);
+  }
+  if ((activeMask & (activeMask - 1u)) == 0) {
+    SsdReaders &pool = devicePool(soleDevice);
+    const auto &indices = buckets[soleDevice];
+    auto batch = pool.enqueueNow(indices.size(), [&](size_t k) { task(indices[k]); }, true);
+    pool.completeNow(batch, true);
+    if (soleDevice < deviceElapsedNs.size()) deviceElapsedNs[soleDevice] = batch->elapsedNanoseconds();
+    if (const std::exception_ptr failure = batch->failure()) std::rethrow_exception(failure);
+    return;
+  }
+
+  std::array<std::shared_ptr<Batch>, kMaxReaderDevices> batches;
+  // Wake external USB4/TB4 controller pools first so their tunnel I/O runs concurrently with internal ANS2.
+  for (uint32_t d = 1; d < kMaxReaderDevices; ++d) {
+    if (buckets[d].empty()) continue;
+    const auto &indices = buckets[d];
+    batches[d] = devicePool(d).enqueueNow(indices.size(), [&task, &indices](size_t k) { task(indices[k]); }, false);
+  }
+  std::exception_ptr firstFailure;
+  if (!buckets[0].empty()) {
+    const auto &indices0 = buckets[0];
+    batches[0] = enqueueNow(indices0.size(), [&task, &indices0](size_t k) { task(indices0[k]); }, true);
+    completeNow(batches[0], true);
+    if (!deviceElapsedNs.empty()) deviceElapsedNs[0] = batches[0]->elapsedNanoseconds();
+    firstFailure = batches[0]->failure();
+  }
+  for (uint32_t d = 1; d < kMaxReaderDevices; ++d) {
+    if (!batches[d]) continue;
+    devicePool(d).completeNow(batches[d], true);
+    if (d < deviceElapsedNs.size()) deviceElapsedNs[d] = batches[d]->elapsedNanoseconds();
+    if (!firstFailure) firstFailure = batches[d]->failure();
+  }
+  if (firstFailure) std::rethrow_exception(firstFailure);
+}
+
 void SsdReaders::runNow(const std::shared_ptr<Batch> &batch) {
+  batch->startedNs_.store(AwakeClock::now().time_since_epoch().count(), std::memory_order_relaxed);
   {
     const std::lock_guard lock(mutex_);
     now_.push_back(batch);

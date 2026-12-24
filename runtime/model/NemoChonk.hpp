@@ -38,6 +38,7 @@ struct NemoFilteredLogits final {
   bool overflow = false;
   double sumExp = 0.0;
   std::span<const TextCandidate> candidates;
+  float cutoffOffset = 0.0f;
 };
 
 struct NemoDFlashProposalDist final {

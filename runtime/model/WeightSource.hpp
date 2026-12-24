@@ -42,6 +42,7 @@ enum class SourceRead : uint8_t { Plain, Blocks };
 // The widest span a Blocks read takes as blocks, a streamed table's widest
 // row (kSparseRowMaximumBytes).
 inline constexpr uint64_t kBlockReadBytes = 64 << 10;
+inline constexpr uint32_t kMaxStorageDevices = 4;
 // The buffer a thread that read spans of at most `bytes` as Blocks holds
 // until it ends: the blocks such a span lies in, in whole 16 KiB pages. It
 // grows to the widest span the thread read; a streamed table counts its
@@ -87,6 +88,21 @@ public:
   void readData(uint64_t offset, std::span<uint8_t> bytes, SourceRead read = SourceRead::Plain) const;
   // Bytes [offset, offset + size) of the file, from its start.
   void readFile(uint64_t offset, std::span<uint8_t> bytes, SourceRead read = SourceRead::Plain) const;
+  void readFileOnDevice(uint32_t deviceId, uint64_t offset, std::span<uint8_t> bytes,
+                        SourceRead read = SourceRead::Plain) const;
+  void setDeviceProfile(uint32_t deviceId, uint64_t priorBwBytesPerSec, uint64_t baseLatencyNs,
+                        std::string role = {});
+  void attachReplica(uint32_t deviceId, const std::filesystem::path &replicaPath, uint64_t priorBwBytesPerSec = 0,
+                     uint64_t baseLatencyNs = 0, std::string role = {});
+  [[nodiscard]] uint32_t configuredDeviceMask() const noexcept;
+  [[nodiscard]] uint32_t onlineDeviceMask() const noexcept;
+  [[nodiscard]] bool isDeviceOnline(uint32_t deviceId) const noexcept;
+  [[nodiscard]] uint64_t devicePriorBw(uint32_t deviceId) const noexcept;
+  [[nodiscard]] uint64_t deviceBaseLatencyNs(uint32_t deviceId) const noexcept;
+  [[nodiscard]] const std::string &deviceRole(uint32_t deviceId) const noexcept;
+  [[nodiscard]] uint64_t deviceBytesRead(uint32_t deviceId) const noexcept;
+  [[nodiscard]] uint64_t deviceFailovers(uint32_t deviceId) const noexcept;
+  void injectDeviceReadErrorForTest(uint32_t deviceId, int err = 5 /* EIO */) const noexcept;
   void checkUnchanged() const;
 
 private:
@@ -99,6 +115,8 @@ private:
 // `source` opened, was written since or cannot be opened, so that a file
 // replaced at its path changes nothing: `source` reads on from its own.
 [[nodiscard]] std::shared_ptr<const WeightSource> reopenWeightSource(const WeightSource &source, WeightReads reads);
+// Attaches any external stripe replicas named by SPLASH_NVME_STRIPE.
+void configureWeightSourceStriping(std::span<WeightSource *const> sources);
 
 // The host's memory a cached read's pages are judged against, in bytes:
 // whether macOS reports normal pressure, its file-backed pages

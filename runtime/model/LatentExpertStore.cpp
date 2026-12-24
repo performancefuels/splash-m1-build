@@ -8,13 +8,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <thread>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <utility>
 
 namespace splash::model {
@@ -62,8 +64,30 @@ uint64_t expertKey(uint32_t layer, uint32_t expert) noexcept {
   return (uint64_t{layer} << 16) | expert;
 }
 
-uint32_t encodeSlot(uint32_t chunk, uint32_t local) noexcept {
-  return (chunk << 24) | (local & 0xFFFFFFu);
+constexpr uint32_t kMaxEncodedChunks = 62u;
+constexpr uint32_t kMaxEncodedChunkSlots = 8191u;
+
+bool zeroCopyEnvEnabled() noexcept {
+  const char *v = std::getenv("SPLASH_NANO_ZEROCOPY");
+  return v && std::string_view(v) == "1";
+}
+
+uint32_t encodeSlot(uint32_t chunk, uint32_t local, uint32_t inPage = 0) noexcept {
+  return (chunk << 26) | (((inPage >> 1) & 0x1FFFu) << 13) | (local & 0x1FFFu);
+}
+
+uint64_t configuredStripePieceBytes(double minExternalBwBytesPerSec) noexcept {
+  if (const char *env = std::getenv("SPLASH_NVME_STRIPE_PIECE_KIB"); env && *env) {
+    char *end = nullptr;
+    const unsigned long kib = std::strtoul(env, &end, 10);
+    if (end && !*end && kib >= 64 && kib <= 4096) {
+      return ((uint64_t{kib} << 10) + kHostPageBytes - 1) / kHostPageBytes * kHostPageBytes;
+    }
+  }
+  if (minExternalBwBytesPerSec > 0.0 && minExternalBwBytesPerSec < 2.0 * static_cast<double>(1ULL << 30)) {
+    return 128ULL << 10;
+  }
+  return 256ULL << 10;
 }
 
 struct AlignedRead final {
@@ -134,24 +158,33 @@ PlannedSource planSource(const LatentExpertSource &src) {
   return p;
 }
 
-uint64_t readExpertIntoSlot(const PlannedSource &src, uint8_t *slotPtr) {
+uint16_t slotInPageFor(const PlannedSource &src, bool zeroCopy) noexcept {
+  if (zeroCopy && src.contiguous && !src.mixed && !src.isGguf && src.inPage < kHostPageBytes &&
+      (src.inPage & 1u) == 0u) {
+    return static_cast<uint16_t>(src.inPage);
+  }
+  return 0u;
+}
+
+uint64_t readExpertIntoSlot(const PlannedSource &src, uint8_t *slotPtr, bool zeroCopy = false, uint32_t deviceId = 0) {
   if (src.mixed) {
-    src.mixed->readFile(src.mixedOffset, {slotPtr, nano::expertBytes});
+    src.mixed->readFileOnDevice(deviceId, src.mixedOffset, {slotPtr, nano::expertBytes});
     nano::expandExpert(slotPtr);
     return nano::expertBytes;
   }
   if (src.isGguf) {
     thread_local std::vector<uint8_t> raw(kGgufExpertMatrixBytes + 2 * kHostPageBytes);
-    src.ggufW1.file->readFile(src.ggufW1.alignedStart, {raw.data(), src.ggufW1.readLen});
+    src.ggufW1.file->readFileOnDevice(deviceId, src.ggufW1.alignedStart, {raw.data(), src.ggufW1.readLen});
     unpackGgmlMxfp4Matrix(raw.data() + src.ggufW1.inPage, slotPtr, slotPtr + LATENT_W1_SCALES_OFF, kGgufExpertBlocks);
-    src.ggufW2.file->readFile(src.ggufW2.alignedStart, {raw.data(), src.ggufW2.readLen});
+    src.ggufW2.file->readFileOnDevice(deviceId, src.ggufW2.alignedStart, {raw.data(), src.ggufW2.readLen});
     unpackGgmlMxfp4Matrix(raw.data() + src.ggufW2.inPage, slotPtr + LATENT_W2_CODES_OFF,
                           slotPtr + LATENT_W2_SCALES_OFF, kGgufExpertBlocks);
     return src.ggufW1.readLen + src.ggufW2.readLen;
   }
   if (src.contiguous) {
-    src.raw.w1Codes->file->readFile(src.alignedStart, {slotPtr, src.readLen});
-    if (src.inPage) std::memmove(slotPtr, slotPtr + src.inPage, LATENT_EXPERT_SLOT_BYTES);
+    src.raw.w1Codes->file->readFileOnDevice(deviceId, src.alignedStart, {slotPtr, src.readLen});
+    if (src.inPage && slotInPageFor(src, zeroCopy) == 0u)
+      std::memmove(slotPtr, slotPtr + src.inPage, LATENT_EXPERT_SLOT_BYTES);
     return src.readLen;
   }
   src.raw.w1Codes->read(0, {slotPtr, LATENT_W1_CODES_BYTES});
@@ -195,8 +228,10 @@ ChunkPlan buildChunkPlan(uint32_t numLayers, const LatentExpertStoreOptions &opt
     floorSlots = std::clamp<uint32_t>(static_cast<uint32_t>(double(capSlots) * share), LATENT_EXPERTS, capSlots);
   }
 
+  constexpr uint32_t maxChunks = std::min<uint32_t>(LATENT_EXPERT_MAX_CHUNKS, kMaxEncodedChunks);
   const uint64_t largestBuf = opt.bufferBytes ? std::min(opt.bufferBytes, maxBufferBytes) : maxBufferBytes;
-  const uint32_t maxChunkSlots = static_cast<uint32_t>(largestBuf / LATENT_EXPERT_SLOT_STRIDE);
+  const uint32_t maxChunkSlots =
+      std::min<uint32_t>(kMaxEncodedChunkSlots, static_cast<uint32_t>(largestBuf / LATENT_EXPERT_SLOT_STRIDE));
   if (!maxChunkSlots) throw std::invalid_argument("device maxBufferLength cannot hold a single expert slot");
 
   // The lent chunk is taken out of the floor, so that the floor and it together are the floor asked for and every
@@ -207,7 +242,7 @@ ChunkPlan buildChunkPlan(uint32_t numLayers, const LatentExpertStoreOptions &opt
         static_cast<uint32_t>((opt.lendBytes + LATENT_EXPERT_SLOT_STRIDE - 1u) / LATENT_EXPERT_SLOT_STRIDE);
     lentSlots = std::min({capSlots - LATENT_EXPERTS, maxChunkSlots, std::max(1u, wantLent)});
     const uint32_t fixedSlots = std::clamp<uint32_t>(floorSlots, LATENT_EXPERTS + lentSlots, capSlots);
-    if ((fixedSlots - lentSlots + maxChunkSlots - 1u) / maxChunkSlots >= LATENT_EXPERT_MAX_CHUNKS) lentSlots = 0;
+    if ((fixedSlots - lentSlots + maxChunkSlots - 1u) / maxChunkSlots >= maxChunks) lentSlots = 0;
     else floorSlots = fixedSlots - lentSlots;
   }
 
@@ -227,9 +262,9 @@ ChunkPlan buildChunkPlan(uint32_t numLayers, const LatentExpertStoreOptions &opt
   plan.lentSlots = lentSlots;
   const uint32_t fixedChunks = plan.floorChunks + (lentSlots ? 1u : 0u);
   if (remElastic > 0) {
-    if (fixedChunks >= LATENT_EXPERT_MAX_CHUNKS)
+    if (fixedChunks >= maxChunks)
       throw std::invalid_argument("expert floor already fills LATENT_EXPERT_MAX_CHUNKS");
-    const uint32_t maxElasticChunks = LATENT_EXPERT_MAX_CHUNKS - fixedChunks;
+    const uint32_t maxElasticChunks = maxChunks - fixedChunks;
     uint32_t elasticSlots =
         std::max<uint32_t>(1u, static_cast<uint32_t>(opt.elasticChunkBytes / LATENT_EXPERT_SLOT_STRIDE));
     const uint32_t minElasticSlots = (remElastic + maxElasticChunks - 1u) / maxElasticChunks;
@@ -240,7 +275,7 @@ ChunkPlan buildChunkPlan(uint32_t numLayers, const LatentExpertStoreOptions &opt
       remElastic -= take;
     }
   }
-  if (plan.slotsPerChunk.size() + (lentSlots ? 1u : 0u) > LATENT_EXPERT_MAX_CHUNKS)
+  if (plan.slotsPerChunk.size() + (lentSlots ? 1u : 0u) > maxChunks)
     throw std::invalid_argument("expert cache exceeds LATENT_EXPERT_MAX_CHUNKS");
   plan.firstSlot.reserve(plan.slotsPerChunk.size() + 1);
   uint32_t cursor = 0;
@@ -296,11 +331,30 @@ struct LatentExpertStore::Impl final {
   SlotRecycler recycler;
   std::optional<ExpertWorth> worth;
   std::vector<SlotOwner> owners;
+  std::vector<uint16_t> slotInPage;
+  bool zeroCopyEnabled = false;
   uint64_t residentCount = 0;
   uint64_t loadSeq = 0;
   bool released = false;
   bool failed = false;
   std::string failure;
+
+  struct StripePiece final {
+    const PlannedSource *src = nullptr;
+    uint8_t *slotPtr = nullptr;
+    uint64_t from = 0;
+    uint64_t to = 0;
+    uint32_t device = 0;
+    bool fullFallback = false;
+  };
+  std::vector<const WeightSource *> uniqueSources;
+  bool stripingEnabled = false;
+  uint32_t configuredDevicesMask = 1u;
+  uint64_t stripePieceBytes = 256ULL << 10;
+  std::array<double, kMaxStorageDevices> ewmaBytesPerSec{};
+  std::array<double, kMaxStorageDevices> baseLatencySec{};
+  std::array<uint64_t, kMaxStorageDevices> ewmaWindowBytes{};
+  std::array<uint64_t, kMaxStorageDevices> ewmaWindowNs{};
 
   // Scratch vectors reused across load() calls under mutex.
   std::vector<uint32_t> scratchMissing;
@@ -356,6 +410,11 @@ struct LatentExpertStore::Impl final {
     std::vector<PendingRead> missReads;
     std::shared_ptr<SsdReaders::Batch> missBatch;
     std::shared_ptr<std::atomic<uint64_t>> missBytes;
+    std::vector<std::pair<const PlannedSource *, uint8_t *>> stripeTargets;
+    std::array<std::vector<StripePiece>, kMaxStorageDevices> stripeBuckets;
+    std::array<std::shared_ptr<SsdReaders::Batch>, kMaxStorageDevices> stripeBatches;
+    std::array<std::shared_ptr<std::atomic<uint64_t>>, kMaxStorageDevices> stripeDevBytes;
+    bool usedStriping = false;
     std::vector<PendingSpecCopy> specCopies;
     std::shared_ptr<SsdReaders::Batch> specBatch;
     std::vector<std::shared_ptr<SpecBuf>> specKeepAlive;
@@ -383,8 +442,44 @@ struct LatentExpertStore::Impl final {
         checkSources(std::move(sourceCheck)), layers(std::move(plannedLayers)),
         numLayers(static_cast<uint32_t>(layers.size())), prefillLayers(prefillLayerCount),
         prefillAheadMinRows(aheadMinRows), prefillAheadMinDistinct(aheadMinDistinct), plan(std::move(p)),
-        recycler(plan.floorSlots), owners(plan.floorSlots) {
+        recycler(plan.floorSlots), owners(plan.floorSlots), slotInPage(plan.floorSlots, 0),
+        zeroCopyEnabled(zeroCopyEnvEnabled()) {
     resetPredictions();
+    auto addSource = [&](const WeightSource *ws) {
+      if (!ws) return;
+      if (std::ranges::find(uniqueSources, ws) == uniqueSources.end()) uniqueSources.push_back(ws);
+    };
+    for (const auto &row : layers) {
+      for (const auto &ps : row) {
+        if (ps.mixed) addSource(ps.mixed);
+        else if (ps.isGguf) {
+          addSource(ps.ggufW1.file);
+          addSource(ps.ggufW2.file);
+        } else if (ps.raw.w1Codes) {
+          addSource(ps.raw.w1Codes->file);
+        }
+      }
+    }
+    for (const WeightSource *ws : uniqueSources) configuredDevicesMask |= ws->configuredDeviceMask();
+    if ((configuredDevicesMask & ~1u) != 0u) {
+      stripingEnabled = true;
+      double minExtBw = 0.0;
+      for (uint32_t d = 0; d < kMaxStorageDevices; ++d) {
+        uint64_t bw = 0, lat = 0;
+        for (const WeightSource *ws : uniqueSources) {
+          if (ws->configuredDeviceMask() & (1u << d)) {
+            bw = std::max(bw, ws->devicePriorBw(d));
+            lat = std::max(lat, ws->deviceBaseLatencyNs(d));
+          }
+        }
+        ewmaBytesPerSec[d] = bw ? static_cast<double>(bw) : (d == 0 ? 5.62e9 : 7.2e8);
+        baseLatencySec[d] = lat ? (static_cast<double>(lat) * 1e-9) : (d == 0 ? 0.000065 : 0.000180);
+        if (d > 0 && (configuredDevicesMask & (1u << d))) {
+          minExtBw = (minExtBw == 0.0) ? ewmaBytesPerSec[d] : std::min(minExtBw, ewmaBytesPerSec[d]);
+        }
+      }
+      stripePieceBytes = configuredStripePieceBytes(minExtBw);
+    }
     scratchMissing.reserve(LATENT_EXPERTS);
     scratchReads.reserve(LATENT_EXPERTS);
     slotTables.reserve(numLayers);
@@ -416,6 +511,10 @@ struct LatentExpertStore::Impl final {
   ~Impl() {
     const std::lock_guard lock(mutex);
     stopAheadLocked();
+    if (split.missBatch) readers->stop(*split.missBatch);
+    for (uint32_t d = 0; d < kMaxStorageDevices; ++d)
+      if (split.stripeBatches[d]) readers->devicePool(d).stop(*split.stripeBatches[d]);
+    split = {};
     pendingAhead = {};
   }
 
@@ -443,7 +542,7 @@ struct LatentExpertStore::Impl final {
 
   uint32_t encodedSlotLocked(uint32_t slot) const noexcept {
     const auto [c, local] = locateSlotLocked(slot);
-    return encodeSlot(c, local);
+    return encodeSlot(c, local, slotInPage[slot]);
   }
 
   void writeSlotTableLocked(uint32_t layer, uint32_t expert, uint32_t encoded) noexcept {
@@ -458,12 +557,14 @@ struct LatentExpertStore::Impl final {
     liveChunkList = std::move(list);
   }
 
-  void setOwnerLocked(uint32_t slot, uint32_t layer, uint32_t expert) noexcept {
+  void setOwnerLocked(uint32_t slot, uint32_t layer, uint32_t expert, uint16_t inPage = 0) noexcept {
     if (!owners[slot].valid()) ++residentCount;
     owners[slot] = {layer, expert};
+    slotInPage[slot] = inPage;
   }
 
   void clearOwnerOnlyLocked(uint32_t slot) noexcept {
+    slotInPage[slot] = 0;
     if (owners[slot].valid()) {
       owners[slot] = {};
       --residentCount;
@@ -471,10 +572,97 @@ struct LatentExpertStore::Impl final {
   }
 
   void clearOwnerLocked(uint32_t slot) noexcept {
+    slotInPage[slot] = 0;
     if (owners[slot].valid()) {
       writeSlotTableLocked(owners[slot].layer, owners[slot].expert, kInvalidSlot);
       owners[slot] = {};
       --residentCount;
+    }
+  }
+
+  std::vector<StripePiece>
+  buildStripePiecesLocked(std::span<const std::pair<const PlannedSource *, uint8_t *>> targets) const {
+    std::vector<StripePiece> rawPieces;
+    rawPieces.reserve(targets.size() * ((LATENT_EXPERT_SLOT_STRIDE + stripePieceBytes - 1) / stripePieceBytes));
+    std::array<double, kMaxStorageDevices> queuedBytes{};
+    for (const auto &[src, dst] : targets) {
+      if (src->contiguous && !src->mixed && !src->isGguf && src->raw.w1Codes && src->raw.w1Codes->file) {
+        const uint32_t mask = src->raw.w1Codes->file->onlineDeviceMask();
+        for (uint64_t from = 0; from < src->readLen; from += stripePieceBytes) {
+          const uint64_t to = std::min(from + stripePieceBytes, src->readLen);
+          const double len = static_cast<double>(to - from);
+          uint32_t bestDev = 0;
+          if ((mask & ~1u) != 0u) {
+            double bestFinish = std::numeric_limits<double>::infinity();
+            for (uint32_t d = 0; d < kMaxStorageDevices; ++d) {
+              if ((mask & (1u << d)) == 0u) continue;
+              const double bw = std::max(ewmaBytesPerSec[d], 50e6);
+              const double finish = (queuedBytes[d] + len) / bw + baseLatencySec[d];
+              if (finish < bestFinish) {
+                bestFinish = finish;
+                bestDev = d;
+              }
+            }
+          }
+          queuedBytes[bestDev] += len;
+          rawPieces.push_back({src, dst, from, to, bestDev, false});
+        }
+      } else {
+        queuedBytes[0] += static_cast<double>(LATENT_EXPERT_SLOT_BYTES);
+        rawPieces.push_back({src, dst, 0, LATENT_EXPERT_SLOT_BYTES, 0u, true});
+      }
+    }
+    if (rawPieces.size() < 2) return rawPieces;
+    std::vector<StripePiece> merged;
+    merged.reserve(rawPieces.size());
+    for (const StripePiece &cur : rawPieces) {
+      if (!merged.empty() && !cur.fullFallback) {
+        StripePiece &prev = merged.back();
+        if (!prev.fullFallback && prev.slotPtr == cur.slotPtr && prev.device == cur.device && prev.to == cur.from) {
+          const double windowSec = (cur.device == 0) ? 0.00045 : 0.00020;
+          const uint64_t minCap = (cur.device == 0) ? (512ULL << 10) : (128ULL << 10);
+          const uint64_t bwWindow =
+              static_cast<uint64_t>(ewmaBytesPerSec[cur.device] * windowSec) & ~(uint64_t{kHostPageBytes} - 1);
+          const uint64_t cap = std::clamp<uint64_t>(bwWindow, minCap, 1536ULL << 10);
+          if (cur.to - prev.from <= cap) {
+            prev.to = cur.to;
+            continue;
+          }
+        }
+      }
+      merged.push_back(cur);
+    }
+    return merged;
+  }
+
+  static uint64_t executeStripePiece(const StripePiece &p, bool zeroCopy) {
+    if (p.fullFallback) return readExpertIntoSlot(*p.src, p.slotPtr, zeroCopy, p.device);
+    const uint64_t len = p.to - p.from;
+    p.src->raw.w1Codes->file->readFileOnDevice(p.device, p.src->alignedStart + p.from, {p.slotPtr + p.from, len});
+    return len;
+  }
+
+  static void finalizeStripeTargets(std::span<const std::pair<const PlannedSource *, uint8_t *>> targets,
+                                    bool zeroCopy) noexcept {
+    for (const auto &[src, dst] : targets) {
+      if (src->contiguous && !src->mixed && !src->isGguf && src->inPage && slotInPageFor(*src, zeroCopy) == 0u)
+        std::memmove(dst, dst + src->inPage, LATENT_EXPERT_SLOT_BYTES);
+    }
+  }
+
+  void updateStripeEwmaLocked(std::span<const uint64_t> batchBytes, std::span<const uint64_t> batchElapsedNs) {
+    if (!stripingEnabled) return;
+    constexpr uint64_t kMinWindowBytes = 4ULL << 20;
+    for (uint32_t d = 0; d < kMaxStorageDevices && d < batchBytes.size() && d < batchElapsedNs.size(); ++d) {
+      if (!batchBytes[d] || !batchElapsedNs[d]) continue;
+      ewmaWindowBytes[d] += batchBytes[d];
+      ewmaWindowNs[d] += batchElapsedNs[d];
+      if (ewmaWindowBytes[d] >= kMinWindowBytes && ewmaWindowNs[d] >= 50000) {
+        const double measured = static_cast<double>(ewmaWindowBytes[d]) / (static_cast<double>(ewmaWindowNs[d]) * 1e-9);
+        ewmaBytesPerSec[d] = 0.85 * ewmaBytesPerSec[d] + 0.15 * std::clamp(measured, 50e6, 25e9);
+        ewmaWindowBytes[d] = 0;
+        ewmaWindowNs[d] = 0;
+      }
     }
   }
 
@@ -626,6 +814,25 @@ struct LatentExpertStore::Impl final {
         if (allocatedChunkCount < plan.slotsPerChunk.size()) {
           s.growUnitBytes = uint64_t{plan.slotsPerChunk[allocatedChunkCount]} * LATENT_EXPERT_SLOT_STRIDE;
         }
+      }
+    }
+    if (stripingEnabled) {
+      for (uint32_t d = 0; d < kMaxStorageDevices; ++d) {
+        if ((configuredDevicesMask & (1u << d)) == 0u) continue;
+        ExpertStoreStats::StorageDevice sd;
+        sd.id = d;
+        sd.online = false;
+        for (const WeightSource *ws : uniqueSources) {
+          if (ws->configuredDeviceMask() & (1u << d)) {
+            if (sd.role.empty()) sd.role = ws->deviceRole(d);
+            if (ws->isDeviceOnline(d)) sd.online = true;
+            sd.readBytes += ws->deviceBytesRead(d);
+            sd.failovers += ws->deviceFailovers(d);
+          }
+        }
+        if (sd.role.empty()) sd.role = (d == 0) ? "internal_ans2" : ("ext_" + std::to_string(d));
+        sd.ewmaGibPerSec = ewmaBytesPerSec[d] / static_cast<double>(1ULL << 30);
+        s.storageDevices.push_back(std::move(sd));
       }
     }
     const std::lock_guard sl(statsMutex);
@@ -896,31 +1103,67 @@ struct LatentExpertStore::Impl final {
       const uint64_t key = expertKey(layer, e);
       const uint32_t slot = recycler.claim(key, thisLoad, scan);
       clearOwnerLocked(slot);
-      setOwnerLocked(slot, layer, e);
+      setOwnerLocked(slot, layer, e, slotInPageFor(layers[layer][e], zeroCopyEnabled));
       reads.push_back({layer, e, slot});
     }
 
     std::shared_ptr<SsdReaders::Batch> batch;
+    bool stripedCompleted = false;
+    std::exception_ptr stripedErr;
     if (!reads.empty()) {
       uint64_t moved = 0;
-      if (specCopies.empty()) {
+      if (stripingEnabled) {
+        copySpec();
+        std::vector<std::pair<const PlannedSource *, uint8_t *>> targets;
+        targets.reserve(reads.size());
+        for (const PendingRead &req : reads)
+          targets.emplace_back(&layers[req.layer][req.expert], slotPointerLocked(req.slot));
+        const auto pieces = buildStripePiecesLocked(targets);
+        std::array<std::atomic<uint64_t>, kMaxStorageDevices> devBytes{};
+        std::array<uint64_t, kMaxReaderDevices> devElapsedNs{};
         std::atomic<uint64_t> batchBytes{0};
-        batch = readers->runBatch(reads.size(), [this, &reads, &batchBytes](size_t idx) {
+        const bool zc = zeroCopyEnabled;
+        try {
+          readers->runStriped(
+              pieces.size(),
+              [&pieces](size_t idx) { return pieces[idx].device; },
+              [&pieces, &batchBytes, &devBytes, zc](size_t idx) {
+                const uint64_t sz = executeStripePiece(pieces[idx], zc);
+                batchBytes.fetch_add(sz, std::memory_order_relaxed);
+                if (pieces[idx].device < kMaxStorageDevices)
+                  devBytes[pieces[idx].device].fetch_add(sz, std::memory_order_relaxed);
+              },
+              devElapsedNs);
+          finalizeStripeTargets(targets, zc);
+        } catch (...) {
+          stripedErr = std::current_exception();
+        }
+        moved = batchBytes.load(std::memory_order_relaxed);
+        std::array<uint64_t, kMaxStorageDevices> plainDevBytes{};
+        for (uint32_t d = 0; d < kMaxStorageDevices; ++d) plainDevBytes[d] = devBytes[d].load(std::memory_order_relaxed);
+        updateStripeEwmaLocked(plainDevBytes, devElapsedNs);
+        stripedCompleted = true;
+      } else if (specCopies.empty()) {
+        std::atomic<uint64_t> batchBytes{0};
+        const bool zc = zeroCopyEnabled;
+        batch = readers->runBatch(reads.size(), [this, &reads, &batchBytes, zc](size_t idx) {
           const PendingRead &req = reads[idx];
           uint8_t *dst = slotPointerLocked(req.slot);
-          batchBytes.fetch_add(readExpertIntoSlot(layers[req.layer][req.expert], dst), std::memory_order_relaxed);
+          batchBytes.fetch_add(readExpertIntoSlot(layers[req.layer][req.expert], dst, zc), std::memory_order_relaxed);
         });
         moved = batchBytes.load(std::memory_order_relaxed);
       } else {
         // The drive reads while the hits are copied.
         auto bytes = std::make_shared<std::atomic<uint64_t>>(0);
+        const bool zc = zeroCopyEnabled;
         std::vector<std::pair<const PlannedSource *, uint8_t *>> targets;
         targets.reserve(reads.size());
         for (const PendingRead &req : reads) targets.emplace_back(&layers[req.layer][req.expert], slotPointerLocked(req.slot));
         batch = readers->start(
             targets.size(),
-            [targets = std::move(targets), bytes](size_t idx) {
-              bytes->fetch_add(readExpertIntoSlot(*targets[idx].first, targets[idx].second), std::memory_order_relaxed);
+            [targets = std::move(targets), bytes, zc](size_t idx) {
+              bytes->fetch_add(readExpertIntoSlot(*targets[idx].first, targets[idx].second, zc),
+                               std::memory_order_relaxed);
             },
             readers->readers());
         copySpec();
@@ -938,7 +1181,12 @@ struct LatentExpertStore::Impl final {
       validateBatchLocked(specPromoted);
       for (const PendingRead &it : specPromoted) writeSlotTableLocked(it.layer, it.expert, encodedSlotLocked(it.slot));
     }
-    if (batch) {
+    if (stripedCompleted) {
+      validateBatchLocked(reads, stripedErr);
+      for (const PendingRead &req : reads) {
+        writeSlotTableLocked(req.layer, req.expert, encodedSlotLocked(req.slot));
+      }
+    } else if (batch) {
       validateBatchLocked(reads, batch->failure());
       for (const PendingRead &req : reads) {
         writeSlotTableLocked(req.layer, req.expert, encodedSlotLocked(req.slot));
@@ -1029,7 +1277,7 @@ struct LatentExpertStore::Impl final {
         const uint32_t e = nextMissing[i];
         const uint32_t slot = recycler.claim(expertKey(nextLayer, e), thisLoad, true);
         clearOwnerLocked(slot);
-        setOwnerLocked(slot, nextLayer, e);
+        setOwnerLocked(slot, nextLayer, e, slotInPageFor(layers[nextLayer][e], zeroCopyEnabled));
         nextReads.push_back({nextLayer, e, slot});
       }
       if (!nextReads.empty()) {
@@ -1166,20 +1414,47 @@ struct LatentExpertStore::Impl final {
       const uint64_t key = expertKey(layer, e);
       const uint32_t slot = recycler.claim(key, thisLoad, false);
       clearOwnerLocked(slot);
-      setOwnerLocked(slot, layer, e);
+      setOwnerLocked(slot, layer, e, slotInPageFor(layers[layer][e], zeroCopyEnabled));
       writeSlotTableLocked(layer, e, encodedSlotLocked(slot));
       split.missReads.push_back({layer, e, slot});
       targets.emplace_back(&layers[layer][e], slotPointerLocked(slot));
     }
     if (!targets.empty()) {
-      split.missBytes = std::make_shared<std::atomic<uint64_t>>(0);
-      auto bytes = split.missBytes;
-      split.missBatch = readers->start(
-          targets.size(),
-          [targets = std::move(targets), bytes = std::move(bytes)](size_t idx) {
-            bytes->fetch_add(readExpertIntoSlot(*targets[idx].first, targets[idx].second), std::memory_order_relaxed);
-          },
-          readers->readers());
+      const bool zc = zeroCopyEnabled;
+      if (stripingEnabled) {
+        split.usedStriping = true;
+        auto pieces = buildStripePiecesLocked(targets);
+        split.stripeTargets = std::move(targets);
+        for (StripePiece &p : pieces) {
+          const uint32_t d = p.device < kMaxStorageDevices ? p.device : 0u;
+          split.stripeBuckets[d].push_back(p);
+        }
+        auto startBucket = [&](uint32_t d) {
+          if (split.stripeBuckets[d].empty()) return;
+          split.stripeDevBytes[d] = std::make_shared<std::atomic<uint64_t>>(0);
+          auto devBytes = split.stripeDevBytes[d];
+          const auto *bucketPtr = &split.stripeBuckets[d];
+          SsdReaders &pool = readers->devicePool(d);
+          split.stripeBatches[d] = pool.start(
+              bucketPtr->size(),
+              [bucketPtr, devBytes, zc](size_t idx) {
+                devBytes->fetch_add(executeStripePiece((*bucketPtr)[idx], zc), std::memory_order_relaxed);
+              },
+              pool.readers());
+        };
+        for (uint32_t d = 1; d < kMaxStorageDevices; ++d) startBucket(d);
+        startBucket(0);
+      } else {
+        split.missBytes = std::make_shared<std::atomic<uint64_t>>(0);
+        auto bytes = split.missBytes;
+        split.missBatch = readers->start(
+            targets.size(),
+            [targets = std::move(targets), bytes = std::move(bytes), zc](size_t idx) {
+              bytes->fetch_add(readExpertIntoSlot(*targets[idx].first, targets[idx].second, zc),
+                               std::memory_order_relaxed);
+            },
+            readers->readers());
+      }
     }
     for (auto &[slot, b] : specCopies) {
       std::memcpy(slotPointerLocked(slot), b->data.data() + b->inPage, LATENT_EXPERT_SLOT_BYTES);
@@ -1190,6 +1465,8 @@ struct LatentExpertStore::Impl final {
         validateBatchLocked(specPromoted);
       } catch (...) {
         if (split.missBatch) readers->stop(*split.missBatch);
+        for (uint32_t d = 0; d < kMaxStorageDevices; ++d)
+          if (split.stripeBatches[d]) readers->devicePool(d).stop(*split.stripeBatches[d]);
         split = {};
         throw;
       }
@@ -1205,7 +1482,25 @@ struct LatentExpertStore::Impl final {
     auto st = std::move(split);
     split = {};
     uint64_t moved = 0;
-    if (st.missBatch) {
+    if (st.usedStriping) {
+      std::exception_ptr firstFailure;
+      std::array<uint64_t, kMaxStorageDevices> plainDevBytes{};
+      std::array<uint64_t, kMaxStorageDevices> devElapsedNs{};
+      auto finishBucket = [&](uint32_t d) {
+        if (!st.stripeBatches[d]) return;
+        readers->devicePool(d).finish(*st.stripeBatches[d]);
+        plainDevBytes[d] = st.stripeDevBytes[d] ? st.stripeDevBytes[d]->load(std::memory_order_relaxed) : 0;
+        devElapsedNs[d] = st.stripeBatches[d]->elapsedNanoseconds();
+        moved += plainDevBytes[d];
+        if (!firstFailure) firstFailure = st.stripeBatches[d]->failure();
+      };
+      finishBucket(0);
+      for (uint32_t d = 1; d < kMaxStorageDevices; ++d) finishBucket(d);
+      totalReadBytes.fetch_add(moved, std::memory_order_relaxed);
+      updateStripeEwmaLocked(plainDevBytes, devElapsedNs);
+      if (!firstFailure) finalizeStripeTargets(st.stripeTargets, zeroCopyEnabled);
+      validateBatchLocked(st.missReads, firstFailure);
+    } else if (st.missBatch) {
       readers->finish(*st.missBatch);
       moved = st.missBytes ? st.missBytes->load(std::memory_order_relaxed) : 0;
       totalReadBytes.fetch_add(moved, std::memory_order_relaxed);
@@ -1270,8 +1565,8 @@ struct LatentExpertStore::Impl final {
         targets.emplace_back(&layers[req.layer][req.expert], slotPointerLocked(req.slot));
       activeAhead.batch = readers->start(
           count,
-          [this, targets = std::move(targets), useIdx](size_t idx) {
-            const uint64_t bytes = readExpertIntoSlot(*targets[idx].first, targets[idx].second);
+          [this, targets = std::move(targets), useIdx, zc = zeroCopyEnabled](size_t idx) {
+            const uint64_t bytes = readExpertIntoSlot(*targets[idx].first, targets[idx].second, zc);
             totalReadBytes.fetch_add(bytes, std::memory_order_relaxed);
             aheadReadBytes[useIdx].fetch_add(bytes, std::memory_order_relaxed);
           },
@@ -1331,19 +1626,23 @@ struct LatentExpertStore::Impl final {
       const uint32_t newSlots = liveSlotsLocked();
       recycler.resize(newSlots);
       owners.resize(newSlots);
+      slotInPage.resize(newSlots, 0);
     } else {
       const uint32_t ownSlots = plan.firstSlot[liveChunkCount];
       recycler.compact(
           ownSlots,
           [this](uint32_t slot) { clearOwnerLocked(slot); },
           [this](uint32_t from, uint32_t to) {
-            std::memcpy(slotPointerLocked(to), slotPointerLocked(from), LATENT_EXPERT_SLOT_BYTES);
+            std::memcpy(slotPointerLocked(to), slotPointerLocked(from) + slotInPage[from], LATENT_EXPERT_SLOT_BYTES);
             const SlotOwner o = owners[from];
             owners[from] = {};
+            slotInPage[from] = 0;
             owners[to] = o;
+            slotInPage[to] = 0;
             if (o.valid()) writeSlotTableLocked(o.layer, o.expert, encodedSlotLocked(to));
           });
       owners.resize(ownSlots);
+      slotInPage.resize(ownSlots);
       lendingState.store(false, std::memory_order_release);
     }
     rebuildLiveChunksLocked();
@@ -1366,13 +1665,16 @@ struct LatentExpertStore::Impl final {
           newAllocSlots,
           [this](uint32_t slot) { clearOwnerLocked(slot); },
           [this](uint32_t from, uint32_t to) {
-            std::memcpy(slotPointerLocked(to), slotPointerLocked(from), LATENT_EXPERT_SLOT_BYTES);
+            std::memcpy(slotPointerLocked(to), slotPointerLocked(from) + slotInPage[from], LATENT_EXPERT_SLOT_BYTES);
             const SlotOwner o = owners[from];
             owners[from] = {};
+            slotInPage[from] = 0;
             owners[to] = o;
+            slotInPage[to] = 0;
             if (o.valid()) writeSlotTableLocked(o.layer, o.expert, encodedSlotLocked(to));
           });
       owners.resize(newAllocSlots);
+      slotInPage.resize(newAllocSlots);
       liveChunkCount = clamped;
     }
     for (uint32_t c = clamped; c < allocatedChunkCount; ++c) chunks[c] = {};
@@ -1403,6 +1705,7 @@ struct LatentExpertStore::Impl final {
     const uint32_t newSlots = liveSlotsLocked();
     recycler.resize(newSlots);
     owners.resize(newSlots);
+    slotInPage.resize(newSlots, 0);
     ++regrows;
     rebuildLiveChunksLocked();
     publishStatsLocked();
@@ -1582,6 +1885,7 @@ void LatentExpertStore::release() {
   impl_->liveChunkList = std::make_shared<std::vector<metal::MetalBuffer>>();
   impl_->recycler.reset();
   for (auto &o : impl_->owners) o = {};
+  for (auto &ip : impl_->slotInPage) ip = 0;
   impl_->residentCount = 0;
   for (auto &tbl : impl_->slotTables)
     std::fill_n(static_cast<uint32_t *>(tbl.contents()), LATENT_EXPERTS, kInvalidSlot);
@@ -1613,6 +1917,7 @@ bool LatentExpertStore::restore(const metal::AllocationAdmission &admit) {
   impl_->recycler.resize(impl_->plan.floorSlots);
   impl_->recycler.reset();
   impl_->owners.assign(impl_->plan.floorSlots, {});
+  impl_->slotInPage.assign(impl_->plan.floorSlots, 0);
   impl_->residentCount = 0;
   for (auto &tbl : impl_->slotTables)
     std::fill_n(static_cast<uint32_t *>(tbl.contents()), LATENT_EXPERTS, kInvalidSlot);

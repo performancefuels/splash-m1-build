@@ -234,6 +234,20 @@ void writeStreamedExperts(json::Writer &w, const std::optional<model::ExpertStor
         writeHostSteps(w, counters.pickup, counters.work, counters.resume);
       });
     }
+    if (!experts->storageDevices.empty()) {
+      w.array("storage_devices", [&] {
+        for (const auto &dev : experts->storageDevices) {
+          w.object([&] {
+            w.field("id", dev.id)
+                .field("role", dev.role)
+                .field("online", dev.online)
+                .field("read_bytes", dev.readBytes)
+                .field("ewma_gib_s", std::round(dev.ewmaGibPerSec * 1000.0) / 1000.0)
+                .field("failovers", dev.failovers);
+          });
+        }
+      });
+    }
     w.field("failure", experts->failure);
   });
 }

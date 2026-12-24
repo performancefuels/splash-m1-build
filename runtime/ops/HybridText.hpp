@@ -192,6 +192,9 @@ public:
                      std::span<const uint32_t> rowMasks = {}) const;
   void logitsArgmax(metal::CommandGraph &graph, const metal::MetalBuffer &logits, const metal::MetalBuffer &rowMasks,
                     const metal::MetalBuffer &idsOut, uint32_t rows, uint32_t outputs) const;
+  void logitsGumbelArgmax(metal::CommandGraph &graph, const metal::MetalBuffer &logits,
+                          const metal::MetalBuffer &summaries, const metal::MetalBuffer &draftRowParams,
+                          const metal::MetalBuffer &idsOut, uint32_t rows, uint32_t outputs) const;
   void filterLogits(metal::CommandGraph &graph, const metal::MetalBuffer &logits,
                     const metal::MetalBuffer &filterRows, const metal::MetalBuffer &summaries,
                     const metal::MetalBuffer &tgSums, const metal::MetalBuffer &candidates, uint32_t rows,

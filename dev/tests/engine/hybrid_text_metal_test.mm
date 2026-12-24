@@ -551,10 +551,10 @@ void multiRequestKernels(MetalBackend &backend) {
     }
     const auto rowParams = sharedBuffer(backend, rows * sizeof(TextDraftRowParams));
     auto *rp = static_cast<TextDraftRowParams *>(rowParams.contents());
-    rp[0] = {TEXT_ALLOW_ALL, 0.0F, 0u, 0u, 0u, {0, 0, 0}};
-    rp[1] = {TEXT_ALLOW_ALL, 1.25F, 12345u, 6789u, 1u, {0, 0, 0}};
-    rp[2] = {TEXT_ALLOW_MASKED | TEXT_ALLOW_END, 0.0F, 0u, 0u, 0u, {0, 0, 0}};
-    rp[3] = {TEXT_ALLOW_ALL, 0.8F, 999u, 42u, 1u, {0, 0, 0}};
+    rp[0] = {TEXT_ALLOW_ALL, 0.0F, 0u, 0u, 0u, 0.0F, {0u, 0u}};
+    rp[1] = {TEXT_ALLOW_ALL, 1.25F, 12345u, 6789u, 1u, 0.0F, {0u, 0u}};
+    rp[2] = {TEXT_ALLOW_MASKED | TEXT_ALLOW_END, 0.0F, 0u, 0u, 0u, 0.0F, {0u, 0u}};
+    rp[3] = {TEXT_ALLOW_ALL, 0.8F, 999u, 42u, 1u, 0.0F, {0u, 0u}};
     const auto vals = sharedBuffer(backend, rows * groups * 4);
     const auto idxs = sharedBuffer(backend, rows * groups * 4);
     const auto batchLogits = zeros(backend, rows * outputs * 4);
@@ -769,6 +769,52 @@ void multiRequestKernels(MetalBackend &backend) {
         for (uint32_t i = 0; i < sums[0].count; ++i)
           require(cands[i].score == gf[cands[i].id], "text_logits_row_filter candidate value mismatch");
       }
+    }
+    // Verify text_logits_row_gumbel_argmax matches exact CPU Gumbel-max over filtered min_p support + greedy row.
+    {
+      splash::ops::HybridText ht(backend, 4, 256);
+      const auto dRows = sharedBuffer(backend, 2 * sizeof(TextDraftRowParams));
+      const auto dOut = sharedBuffer(backend, 2 * 4);
+      auto *drp = static_cast<TextDraftRowParams *>(dRows.contents());
+      drp[0] = {fr[0].allow_mask, fr[0].inv_temperature, 0x12345678u, 0x9abcdef0u, 1u, fr[0].cutoff_offset, {0u, 0u}};
+      drp[1] = {TEXT_ALLOW_ALL, 0.0F, 0u, 0u, 0u, 0.0F, {0u, 0u}};
+      CommandGraph dg;
+      ht.logitsGumbelArgmax(dg, yF32, fSums, dRows, dOut, 2u, outputs);
+      static_cast<void>(backend.submitCommandAsync(dg.dispatches()).wait());
+      const auto *gotD = static_cast<const uint32_t *>(dOut.contents());
+      auto cpuGumbel = [](uint64_t seed, uint32_t col) -> float {
+        uint64_t z = seed ^ (uint64_t{col} * 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z ^= (z >> 31);
+        const float u = (float(uint32_t(z >> 41)) + 0.5F) * (1.0F / 8388608.0F);
+        return -std::log(-std::log(u));
+      };
+      const uint64_t seed0 = uint64_t{drp[0].seed_lo} | (uint64_t{drp[0].seed_hi} << 32);
+      const float cutoff0 = sums[0].max_val + drp[0].cutoff_offset;
+      float bestScore0 = -INFINITY;
+      uint32_t exp0 = UINT32_MAX;
+      for (uint32_t c = 0; c < outputs; ++c) {
+        if (c < 1000 && c != 2) continue;
+        const float v = gf[c];
+        if (v < cutoff0) continue;
+        const float sc = v * drp[0].inv_temperature + cpuGumbel(seed0, c);
+        if (sc > bestScore0) {
+          bestScore0 = sc;
+          exp0 = c;
+        }
+      }
+      require(gotD[0] == exp0, "text_logits_row_gumbel_argmax sampled winner mismatch");
+      float best1 = -INFINITY;
+      uint32_t exp1 = UINT32_MAX;
+      for (uint32_t c = 0; c < outputs; ++c) {
+        const float v = gf[outputs + c];
+        if (v > best1) {
+          best1 = v;
+          exp1 = c;
+        }
+      }
+      require(gotD[1] == exp1, "text_logits_row_gumbel_argmax greedy winner mismatch");
     }
   }
   // Verify fused epilogues (Relu2, Add) and split projections (split_f32_bf16, split2, split3)
@@ -1762,6 +1808,143 @@ void streamedExperts(MetalBackend &backend) {
     const auto use = three.stats().uses[1];
     std::cout << "three layers: " << use.prefetched << " of " << use.read << " absent experts came by guess"
               << (splits ? ", split" : "") << "\n";
+  }
+
+  // E5. Zero-copy 2-byte-aligned inPage funnel-shift Metal loads (SPLASH_NANO_ZEROCOPY=1) + multi-controller
+  // SEFT striping + ENXIO failover + lend/shrink compaction across all even misalignments {0,2,4,6,8,10,12,14}.
+  {
+    struct EnvGuard {
+      const char *key;
+      std::string prev;
+      bool had = false;
+      explicit EnvGuard(const char *k, const char *val) : key(k) {
+        if (const char *old = std::getenv(k)) {
+          had = true;
+          prev = old;
+        }
+        ::setenv(k, val, 1);
+      }
+      ~EnvGuard() {
+        if (had) ::setenv(key, prev.c_str(), 1);
+        else ::unsetenv(key);
+      }
+    };
+    const auto zcPath =
+        std::filesystem::temp_directory_path() / ("splash-zc-primary-" + std::to_string(::getpid()) + ".bin");
+    const auto zcRepPath =
+        std::filesystem::temp_directory_path() / ("splash-zc-replica-" + std::to_string(::getpid()) + ".bin");
+    TempFileGuard zcGuard1{zcPath}, zcGuard2{zcRepPath};
+    constexpr uint64_t kZcHeaderOff = 4110; // 4096 + 14 -> tests every even misalignment (14, 0, 2, 4, 6, 8, 10, 12)
+    std::array<uint64_t, kUnique * 4> zcOffsets{};
+    {
+      std::ofstream out(zcPath, std::ios::binary | std::ios::trunc);
+      require(out.good(), "unable to create temp zero-copy test file");
+      std::vector<char> hdr(kZcHeaderOff, 0x42);
+      out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+      uint64_t off = 0;
+      const char pad2[2] = {0x11, 0x22};
+      for (uint32_t u = 0; u < kUnique; ++u) {
+        zcOffsets[u * 4 + 0] = off;
+        out.write(reinterpret_cast<const char *>(blobs[u].w1Codes.data()), LATENT_W1_CODES_BYTES);
+        off += LATENT_W1_CODES_BYTES;
+        zcOffsets[u * 4 + 1] = off;
+        out.write(reinterpret_cast<const char *>(blobs[u].w1Scales.data()), LATENT_W1_SCALES_BYTES);
+        off += LATENT_W1_SCALES_BYTES;
+        zcOffsets[u * 4 + 2] = off;
+        out.write(reinterpret_cast<const char *>(blobs[u].w2Codes.data()), LATENT_W2_CODES_BYTES);
+        off += LATENT_W2_CODES_BYTES;
+        zcOffsets[u * 4 + 3] = off;
+        out.write(reinterpret_cast<const char *>(blobs[u].w2Scales.data()), LATENT_W2_SCALES_BYTES);
+        off += LATENT_W2_SCALES_BYTES;
+        out.write(pad2, 2);
+        off += 2; // advances inPage by +2 bytes for each unique expert u!
+      }
+      require(out.good(), "failed to write temp zero-copy test file");
+    }
+    std::filesystem::copy_file(zcPath, zcRepPath, std::filesystem::copy_options::overwrite_existing);
+
+    auto zcOwner = std::make_shared<TensorOwner>();
+    zcOwner->file = std::make_shared<splash::model::WeightSource>(zcPath, splash::model::WeightReads::Uncached);
+    zcOwner->file->setDataOffset(kZcHeaderOff);
+    zcOwner->file->setDeviceProfile(0, 5620000000ULL, 65000ULL, "internal_ans2");
+    zcOwner->file->attachReplica(1, zcRepPath, 1400000000ULL, 120000ULL, "ext_usb_test");
+    zcOwner->tensors.reserve(kUnique * 4);
+    for (uint32_t u = 0; u < kUnique; ++u)
+      for (uint32_t k = 0; k < 4; ++k)
+        zcOwner->tensors.push_back({zcOwner->file.get(), "U8", {sizes[k]}, zcOffsets[u * 4 + k], sizes[k]});
+
+    std::vector<std::vector<splash::model::LatentExpertSource>> zcSources(kLayers);
+    for (uint32_t l = 0; l < kLayers; ++l) {
+      zcSources[l].resize(LATENT_EXPERTS);
+      for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
+        const uint32_t u = (e + l) % kUnique;
+        zcSources[l][e] = {&zcOwner->tensors[u * 4 + 0], &zcOwner->tensors[u * 4 + 1],
+                           &zcOwner->tensors[u * 4 + 2], &zcOwner->tensors[u * 4 + 3]};
+      }
+    }
+
+    EnvGuard zcEnv("SPLASH_NANO_ZEROCOPY", "1");
+    constexpr uint32_t kLent = 24, kElastic = 16;
+    const uint64_t fixedBytes = floorBytes + uint64_t{kLent} * LATENT_EXPERT_SLOT_STRIDE;
+    splash::model::LatentExpertStoreOptions zOpts;
+    zOpts.floorBytes = fixedBytes;
+    zOpts.memoryBytes = fixedBytes + uint64_t{kElastic} * LATENT_EXPERT_SLOT_STRIDE;
+    zOpts.elasticChunkBytes = 8ull * LATENT_EXPERT_SLOT_STRIDE;
+    zOpts.prefillLayers = kLayers;
+    zOpts.lend = true;
+    zOpts.lendBytes = uint64_t{kLent} * LATENT_EXPERT_SLOT_STRIDE;
+    zOpts.readers = std::make_shared<splash::model::SsdReaders>(8);
+    splash::model::LatentExpertStore zcStore(backend, std::move(zcSources), zcOwner, std::move(zOpts));
+    require(bool(zcStore.growTowardCap(splash::metal::admittedWithin)) &&
+                bool(zcStore.growTowardCap(splash::metal::admittedWithin)),
+            "zero-copy striped store failed to grow");
+    zcStore.lend(true);
+    require(sameOn(ht, zcStore, 0, 1, false, wBase.bias, refL0R1), "zero-copy striped rows=1 mismatch");
+    require(sameOn(ht, zcStore, 0, 4, false, wBase.bias, refL0R4), "zero-copy striped rows=4 mismatch");
+    require(sameOn(ht, zcStore, 1, 131, true, biasAll, refL1R131All), "zero-copy striped rows=131 mismatch");
+    // Verify split-load path under zero-copy + striping.
+    {
+      zcStore.release();
+      require(zcStore.restore(splash::metal::admittedWithin), "zero-copy store restore failed");
+      zcStore.lend(true);
+      splash::ops::LatentWeights wSplit = wBase;
+      wSplit.stream = &zcStore;
+      wSplit.streamLayer = 0;
+      std::memcpy(ht.shortcut.contents(), inShortcut.contents(), uint64_t{4} * WIDE_WIDTH * 2u);
+      std::memcpy(ht.input.contents(), inDense.contents(), uint64_t{4} * WIDE_WIDTH * 2u);
+      CommandGraph g;
+      ht.routedPrepare(g, wSplit, 4);
+      zcStore.addSplitLoad(
+          g, 0, 4, ht.tileDescsBuffer(), ht.hitTileDescsBuffer(), ht.missTileDescsBuffer(),
+          [&] { ht.dense(g, denseUp, denseDown, 4); },
+          [&] { ht.routedExecuteDescs(g, wSplit, 4, ht.hitTileDescsBuffer()); });
+      ht.routedExecuteDescs(g, wSplit, 4, ht.missTileDescsBuffer());
+      ht.routedCombine(g, wSplit, 4);
+      static_cast<void>(backend.submitCommandAsync(g.command()).wait());
+      require(!std::memcmp(refL0R4.data(), ht.update.contents(), refL0R4.size() * 2u),
+              "zero-copy striped split-load rows=4 mismatch");
+    }
+    const auto st1 = zcStore.stats();
+    require(st1.storageDevices.size() == 2 && st1.storageDevices[0].readBytes > 0 &&
+                st1.storageDevices[1].readBytes > 0,
+            "SEFT striping did not dispatch across both controllers");
+    // Test compaction of non-zero inPage slots during releaseToFloor() and hot-unplug ENXIO failover.
+    require(bool(zcStore.growTowardCap(splash::metal::admittedWithin)) &&
+                bool(zcStore.growTowardCap(splash::metal::admittedWithin)),
+            "zero-copy store second grow failed");
+    zcStore.lend(true);
+    require(sameOn(ht, zcStore, 1, 131, true, biasAll, refL1R131All), "zero-copy pre-compact rows=131 mismatch");
+    require(zcStore.releaseToFloor() == uint64_t{kElastic} * LATENT_EXPERT_SLOT_STRIDE,
+            "zero-copy releaseToFloor returned wrong bytes");
+    require(sameOn(ht, zcStore, 0, 4, false, wBase.bias, refL0R4), "zero-copy post-compact rows=4 mismatch");
+    zcOwner->file->injectDeviceReadErrorForTest(1, 6 /* ENXIO */);
+    zcStore.release();
+    require(zcStore.restore(splash::metal::admittedWithin), "zero-copy store failover restore failed");
+    require(sameOn(ht, zcStore, 0, 131, true, wBase.bias, refL0R131), "zero-copy ENXIO failover rows=131 mismatch");
+    const auto st2 = zcStore.stats();
+    require(st2.storageDevices.size() == 2 && !st2.storageDevices[1].online && st2.storageDevices[1].failovers >= 1,
+            "ENXIO failover did not mark external replica offline");
+    std::cout << "zero-copy funnel-shift + 2-drive SEFT striping + ENXIO failover passed\n";
   }
 
   // F. GGUF GGML_TYPE_MXFP4 packing + LatentExpertStore GGUF streaming parity.

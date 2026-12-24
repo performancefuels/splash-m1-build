@@ -1335,6 +1335,73 @@ kernel void text_logits_row_argmax(device const float *logits [[buffer(0)]], dev
   }
 }
 
+// Per-row masked Gumbel-max (or greedy when inv_temperature == 0) over materialized FP32
+// draft logits using the exact min_p / tail cutoff computed by text_logits_row_filter.
+kernel void text_logits_row_gumbel_argmax(device const float *logits [[buffer(0)]],
+                                          device const TextLogitsSummary *summaries [[buffer(1)]],
+                                          device const TextDraftRowParams *row_params [[buffer(2)]],
+                                          device float *best_values [[buffer(3)]],
+                                          device uint *best_indices [[buffer(4)]],
+                                          constant TextLogitsArgmaxParams &p [[buffer(5)]],
+                                          uint2 group [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]],
+                                          uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float sg_val[8];
+  threadgroup uint sg_idx[8];
+  const uint row = group.y;
+  const uint g = group.x;
+  const TextDraftRowParams rp = row_params[row];
+  const TextLogitsSummary sum = summaries[row];
+  const bool sampled = rp.inv_temperature > 0.0f;
+  const bool valid_max = !sum.nonfinite && isfinite(sum.max_val);
+  const float cutoff = sum.max_val + rp.cutoff_offset;
+  const ulong seed = ulong(rp.seed_lo) | (ulong(rp.seed_hi) << 32);
+  device const float *row_logits = logits + ulong(row) * p.outputs;
+  float best = -INFINITY;
+  uint best_idx = UINT_MAX;
+  if (!sampled || valid_max) {
+    const uint stride = p.groups * 256u;
+    for (uint col = g * 256u + tid; col < p.outputs; col += stride) {
+      if (!text_token_allowed(col, rp.allow_mask)) continue;
+      const float v = row_logits[col];
+      if (!isfinite(v)) continue;
+      if (sampled && v < cutoff) continue;
+      const float score = sampled ? (v * rp.inv_temperature + text_gumbel(seed, col)) : v;
+      if (score > best || (score == best && col < best_idx)) {
+        best = score;
+        best_idx = col;
+      }
+    }
+  } else if (g == 0u && tid == 0u) {
+    best = 0.0f;
+    best_idx = 0u;
+  }
+  const float group_best = simd_max(best);
+  const uint group_idx = isfinite(group_best) ? simd_min(best == group_best ? best_idx : UINT_MAX) : UINT_MAX;
+  if (!lane) {
+    sg_val[sg] = group_best;
+    sg_idx[sg] = group_idx;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!tid) {
+    float v = sg_val[0];
+    uint idx = sg_idx[0];
+    for (uint s = 1; s < 8u; ++s) {
+      if (sg_val[s] > v || (sg_val[s] == v && sg_idx[s] < idx)) {
+        v = sg_val[s];
+        idx = sg_idx[s];
+      }
+    }
+    if (g == 0u && idx == UINT_MAX) {
+      v = 0.0f;
+      idx = 0u;
+    }
+    best_values[ulong(row) * p.groups + g] = v;
+    best_indices[ulong(row) * p.groups + g] = idx;
+  }
+}
+
 kernel void prediction_argmax_pairs(device const float *values [[buffer(0)]], device const uint *indices [[buffer(1)]],
                                     device uint *out [[buffer(2)]], constant TextArgmaxReduceParams &p [[buffer(3)]],
                                     uint2 group [[threadgroup_position_in_grid]],
@@ -1651,15 +1718,44 @@ inline bfloat4 decode_mxfp4_4(uint bits, float scale) {
                         e2m1_signed[(bits >> 8) & 15u], e2m1_signed[(bits >> 12) & 15u]) * scale);
 }
 
+inline uint load_u32_shifted(device const uchar *base16_plus_4, uint packed_mis) {
+  device const uint *p = reinterpret_cast<device const uint *>(base16_plus_4 + (packed_mis & ~3u));
+  const uint sub = packed_mis & 3u;
+  if (sub == 0u) return p[0];
+  const uint sh = sub * 8u;
+  return (p[0] >> sh) | (p[1] << (32u - sh));
+}
+
+inline uint4 load_u128_shifted(device const uchar *base16, uint packed_mis) {
+  device const uint4 *p = reinterpret_cast<device const uint4 *>(base16);
+  if (packed_mis == 0u) return p[0];
+  const uint4 v0 = p[0], v1 = p[1];
+  const uint words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+  const uint w_off = packed_mis >> 2;
+  const uint sub = packed_mis & 3u;
+  if (sub == 0u) return uint4(words[w_off + 0u], words[w_off + 1u], words[w_off + 2u], words[w_off + 3u]);
+  const uint sh = sub * 8u;
+  const uint rsh = 32u - sh;
+  return uint4((words[w_off + 0u] >> sh) | (words[w_off + 1u] << rsh),
+               (words[w_off + 1u] >> sh) | (words[w_off + 2u] << rsh),
+               (words[w_off + 2u] >> sh) | (words[w_off + 3u] << rsh),
+               (words[w_off + 3u] >> sh) | (words[w_off + 4u] << rsh));
+}
+
 template<bool Up>
 inline void latent_streamed_ptrs(device const uint *slot_table, constant ulong *chunk_addrs, uint expert,
-                                 thread device const uchar *&packed, thread device const uchar *&scales) {
+                                 thread device const uchar *&packed, thread device const uchar *&scales,
+                                 thread uint &packed_mis) {
   const uint entry = slot_table[expert];
-  const uint chunk = entry >> 24;
-  const uint local = entry & 0xFFFFFFu;
-  const ulong base = chunk_addrs[chunk] + ulong(local) * LATENT_EXPERT_SLOT_STRIDE;
-  packed = reinterpret_cast<device const uchar *>(base + (Up ? 0ul : ulong(LATENT_W2_CODES_OFF)));
-  scales = reinterpret_cast<device const uchar *>(base + (Up ? ulong(LATENT_W1_SCALES_OFF) : ulong(LATENT_W2_SCALES_OFF)));
+  const uint chunk = entry >> 26;
+  const uint in_page = ((entry >> 13) & 0x1FFFu) << 1;
+  const uint local = entry & 0x1FFFu;
+  const ulong slot_base = chunk_addrs[chunk] + ulong(local) * LATENT_EXPERT_SLOT_STRIDE;
+  packed_mis = in_page & 15u;
+  packed = reinterpret_cast<device const uchar *>(slot_base + ulong(in_page & ~15u) +
+                                                  (Up ? 0ul : ulong(LATENT_W2_CODES_OFF)));
+  scales = reinterpret_cast<device const uchar *>(slot_base + ulong(in_page) +
+                                                  (Up ? ulong(LATENT_W1_SCALES_OFF) : ulong(LATENT_W2_SCALES_OFF)));
 }
 
 // Dual-column MXFP4 GEMV for single-row decode: uses 32-bit chunks for Up
@@ -1667,7 +1763,7 @@ inline void latent_streamed_ptrs(device const uint *slot_table, constant ulong *
 // full-block loads for Down (inputs=4096 -> 128 blocks, 4x fewer loads/scales).
 template<bool Up>
 inline void latent_project(device const bfloat *x, device const uchar *expert_packed, device const uchar *expert_scales,
-                           device bfloat *out, uint2 group, uint lane, uint sg) {
+                           device bfloat *out, uint2 group, uint lane, uint sg, uint packed_mis = 0u) {
   constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
   constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
   const uint col0 = (group.x * 8u + sg) * 2u;
@@ -1677,12 +1773,13 @@ inline void latent_project(device const bfloat *x, device const uchar *expert_pa
   float a0 = 0.0f, b0 = 0.0f;
   if constexpr (Up) {
     constexpr uint chunks = inputs / 8u;
-    device const uint *w0 = reinterpret_cast<device const uint *>(expert_packed + row0 * (inputs / 2u));
-    device const uint *w1 = reinterpret_cast<device const uint *>(expert_packed + (row0 + 1u) * (inputs / 2u));
+    device const uchar *w0 = expert_packed + row0 * (inputs / 2u);
+    device const uchar *w1 = expert_packed + (row0 + 1u) * (inputs / 2u);
     device const uchar *s0 = expert_scales + row0 * (inputs / 32u);
     device const uchar *s1 = expert_scales + (row0 + 1u) * (inputs / 32u);
     for (uint j = lane; j < chunks; j += 32u) {
-      const uint bits0 = w0[j], bits1 = w1[j];
+      const uint bits0 = load_u32_shifted(w0 + j * 4u, packed_mis);
+      const uint bits1 = load_u32_shifted(w1 + j * 4u, packed_mis);
       const float sc0 = as_type<float>(uint(s0[j >> 2]) << 23);
       const float sc1 = as_type<float>(uint(s1[j >> 2]) << 23);
       const uint4 xv = x_quads[j];
@@ -1700,12 +1797,13 @@ inline void latent_project(device const bfloat *x, device const uchar *expert_pa
     }
   } else {
     constexpr uint blocks = inputs / 32u;
-    device const uint4 *w0 = reinterpret_cast<device const uint4 *>(expert_packed + row0 * (inputs / 2u));
-    device const uint4 *w1 = reinterpret_cast<device const uint4 *>(expert_packed + (row0 + 1u) * (inputs / 2u));
+    device const uchar *w0 = expert_packed + row0 * (inputs / 2u);
+    device const uchar *w1 = expert_packed + (row0 + 1u) * (inputs / 2u);
     device const uchar *s0 = expert_scales + row0 * blocks;
     device const uchar *s1 = expert_scales + (row0 + 1u) * blocks;
     for (uint j = lane; j < blocks; j += 32u) {
-      const uint4 wq0 = w0[j], wq1 = w1[j];
+      const uint4 wq0 = load_u128_shifted(w0 + j * 16u, packed_mis);
+      const uint4 wq1 = load_u128_shifted(w1 + j * 16u, packed_mis);
       const float sc0 = as_type<float>(uint(s0[j]) << 23);
       const float sc1 = as_type<float>(uint(s1[j]) << 23);
       float ba = 0.0f, bb = 0.0f;
@@ -1755,8 +1853,9 @@ kernel void name(device const bfloat *x [[buffer(0)]], device const uint *slot_t
                  constant ulong *chunk_addrs [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]], \
                  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
   device const uchar *ep, *es; \
-  latent_streamed_ptrs<up>(slot_table, chunk_addrs, route[g.y], ep, es); \
-  latent_project<up>(x, ep, es, y, g, lane, sg); }
+  uint mis = 0u; \
+  latent_streamed_ptrs<up>(slot_table, chunk_addrs, route[g.y], ep, es, mis); \
+  latent_project<up>(x, ep, es, y, g, lane, sg, mis); }
 LATENT_PROJECT_STREAMED(latent_expand_streamed, true)
 LATENT_PROJECT_STREAMED(latent_contract_streamed, false)
 
@@ -1766,7 +1865,7 @@ LATENT_PROJECT_STREAMED(latent_contract_streamed, false)
 template<bool Up, uint Live>
 inline void latent_dedup_impl(device const bfloat *x, device const uchar *expert_packed,
                               device const uchar *expert_scales, device const uint *grouped_routes, uint start,
-                              uint col0, device bfloat *out, uint lane) {
+                              uint col0, device bfloat *out, uint lane, uint packed_mis = 0u) {
   constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
   constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
   const uint r0 = grouped_routes[start + 0u];
@@ -1782,12 +1881,13 @@ inline void latent_dedup_impl(device const bfloat *x, device const uchar *expert
   float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
   if constexpr (Up) {
     constexpr uint chunks = inputs / 8u;
-    device const uint *w0 = reinterpret_cast<device const uint *>(expert_packed + row0 * (inputs / 2u));
-    device const uint *w1 = reinterpret_cast<device const uint *>(expert_packed + (row0 + 1u) * (inputs / 2u));
+    device const uchar *w0 = expert_packed + row0 * (inputs / 2u);
+    device const uchar *w1 = expert_packed + (row0 + 1u) * (inputs / 2u);
     device const uchar *s0 = expert_scales + row0 * (inputs / 32u);
     device const uchar *s1 = expert_scales + (row0 + 1u) * (inputs / 32u);
     for (uint j = lane; j < chunks; j += 32u) {
-      const uint bits0 = w0[j], bits1 = w1[j];
+      const uint bits0 = load_u32_shifted(w0 + j * 4u, packed_mis);
+      const uint bits1 = load_u32_shifted(w1 + j * 4u, packed_mis);
       const float sc0 = as_type<float>(uint(s0[j >> 2]) << 23);
       const float sc1 = as_type<float>(uint(s1[j >> 2]) << 23);
       const float4 w0a = float4(e2m1_signed[bits0 & 15u], e2m1_signed[(bits0 >> 4) & 15u],
@@ -1825,12 +1925,13 @@ inline void latent_dedup_impl(device const bfloat *x, device const uchar *expert
     }
   } else {
     constexpr uint blocks = inputs / 32u;
-    device const uint4 *w0 = reinterpret_cast<device const uint4 *>(expert_packed + row0 * (inputs / 2u));
-    device const uint4 *w1 = reinterpret_cast<device const uint4 *>(expert_packed + (row0 + 1u) * (inputs / 2u));
+    device const uchar *w0 = expert_packed + row0 * (inputs / 2u);
+    device const uchar *w1 = expert_packed + (row0 + 1u) * (inputs / 2u);
     device const uchar *s0 = expert_scales + row0 * blocks;
     device const uchar *s1 = expert_scales + (row0 + 1u) * blocks;
     for (uint j = lane; j < blocks; j += 32u) {
-      const uint4 wq0 = w0[j], wq1 = w1[j];
+      const uint4 wq0 = load_u128_shifted(w0 + j * 16u, packed_mis);
+      const uint4 wq1 = load_u128_shifted(w1 + j * 16u, packed_mis);
       const float sc0 = as_type<float>(uint(s0[j]) << 23);
       const float sc1 = as_type<float>(uint(s1[j]) << 23);
       float da0 = 0.0f, da1 = 0.0f, da2 = 0.0f, da3 = 0.0f;
@@ -1923,11 +2024,12 @@ kernel void name(device const bfloat *x [[buffer(0)]], device const uint *slot_t
   const uint4 desc = tile_descs[2 + g.y]; \
   const uint col0 = (g.x * 8u + sg) * 2u; \
   device const uchar *ep, *es; \
-  latent_streamed_ptrs<up>(slot_table, chunk_addrs, desc.x, ep, es); \
-  if (desc.z == 1u) latent_dedup_impl<up, 1>(x, ep, es, grouped_routes, desc.y, col0, y, lane); \
-  else if (desc.z == 2u) latent_dedup_impl<up, 2>(x, ep, es, grouped_routes, desc.y, col0, y, lane); \
-  else if (desc.z == 3u) latent_dedup_impl<up, 3>(x, ep, es, grouped_routes, desc.y, col0, y, lane); \
-  else latent_dedup_impl<up, 4>(x, ep, es, grouped_routes, desc.y, col0, y, lane); \
+  uint mis = 0u; \
+  latent_streamed_ptrs<up>(slot_table, chunk_addrs, desc.x, ep, es, mis); \
+  if (desc.z == 1u) latent_dedup_impl<up, 1>(x, ep, es, grouped_routes, desc.y, col0, y, lane, mis); \
+  else if (desc.z == 2u) latent_dedup_impl<up, 2>(x, ep, es, grouped_routes, desc.y, col0, y, lane, mis); \
+  else if (desc.z == 3u) latent_dedup_impl<up, 3>(x, ep, es, grouped_routes, desc.y, col0, y, lane, mis); \
+  else latent_dedup_impl<up, 4>(x, ep, es, grouped_routes, desc.y, col0, y, lane, mis); \
 }
 LATENT_DEDUP_STREAMED(latent_expand_dedup_streamed, true)
 LATENT_DEDUP_STREAMED(latent_contract_dedup_streamed, false)
@@ -2031,13 +2133,13 @@ union LatentBatchStage {
 template<bool Up, class Multiply>
 inline void latent_batch_blocks(device const uchar *expert_packed, device const uchar *expert_scales,
                                 device const uint *grouped_routes, uint col0, uint start, uint row_count,
-                                threadgroup LatentBatchStage<Up> &stage, uint tid, Multiply multiply) {
+                                threadgroup LatentBatchStage<Up> &stage, uint tid, uint packed_mis, Multiply multiply) {
   constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
   constexpr uint K = 32;
   const ulong base = ulong(col0 + tid) * inputs;
   threadgroup bfloat4 *dst = reinterpret_cast<threadgroup bfloat4 *>(stage.w + tid * K);
   constexpr uint steps = inputs / K;
-  uint4 words = *reinterpret_cast<device const uint4 *>(expert_packed + base / 2);
+  uint4 words = load_u128_shifted(expert_packed + base / 2, packed_mis);
   uchar sc_byte = expert_scales[base / 32];
 
   for (uint s = 0; s < steps; ++s) {
@@ -2050,7 +2152,7 @@ inline void latent_batch_blocks(device const uchar *expert_packed, device const 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (s + 1u < steps) {
       const ulong nbase = base + (s + 1u) * K;
-      words = *reinterpret_cast<device const uint4 *>(expert_packed + nbase / 2);
+      words = load_u128_shifted(expert_packed + nbase / 2, packed_mis);
       sc_byte = expert_scales[nbase / 32];
     }
     multiply(s * K);
@@ -2078,7 +2180,7 @@ template<bool Up, ushort M>
 __attribute__((noinline)) void latent_batch_m_apple7_8(
     device bfloat *rows_x, device const uchar *expert_packed, device const uchar *expert_scales,
     device const uint *grouped_routes, uint col0, uint start, uint row_count,
-    threadgroup LatentBatchStage<Up> &stage, uint tid, device bfloat *out) {
+    threadgroup LatentBatchStage<Up> &stage, uint tid, device bfloat *out, uint packed_mis = 0u) {
   static_assert(sizeof(LatentBatchStage<Up>) <= 16 * 1024, "latent MMA stage");
   static_assert(M % 8 == 0 && M <= 64, "whole row fragments");
   constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
@@ -2086,7 +2188,7 @@ __attribute__((noinline)) void latent_batch_m_apple7_8(
   const uint first = (tid / 32) * 32 + l.fn;
   if (!row_count) return;
   float2 acc[M / 8][4] = {};
-  latent_batch_blocks<Up>(expert_packed, expert_scales, grouped_routes, col0, start, row_count, stage, tid,
+  latent_batch_blocks<Up>(expert_packed, expert_scales, grouped_routes, col0, start, row_count, stage, tid, packed_mis,
                           [&](uint k) {
 #pragma unroll
     for (uint d = 0; d < 32; d += 8) {
@@ -2125,7 +2227,7 @@ __attribute__((noinline)) void latent_batch_m(device bfloat *rows_x, device cons
                                               device const uchar *expert_scales, device const uint *grouped_routes,
                                               uint col0, uint start, uint row_count,
                                               threadgroup LatentBatchStage<Up> &stage,
-                                              uint tid, device bfloat *out) {
+                                              uint tid, device bfloat *out, uint packed_mis = 0u) {
   constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
   constexpr ushort N = LatentBatchStage<Up>::columns(), K = 32;
   auto a = tensor(rows_x, dextents<int, 2>{int(inputs), int(M)}, array<int, 2>{1, int(inputs)});
@@ -2139,7 +2241,7 @@ __attribute__((noinline)) void latent_batch_m(device bfloat *rows_x, device cons
 #pragma unroll
   for (ushort i = 0; i < accum.get_capacity(); ++i) accum[i] = 0.0f;
 
-  latent_batch_blocks<Up>(expert_packed, expert_scales, grouped_routes, col0, start, row_count, stage, tid,
+  latent_batch_blocks<Up>(expert_packed, expert_scales, grouped_routes, col0, start, row_count, stage, tid, packed_mis,
                           [&](uint k) {
     auto as = a.template slice<K, M>(int(k), 0);
     operation.run(as, b, accum);
@@ -2155,12 +2257,12 @@ __attribute__((noinline)) void latent_batch_m(device bfloat *rows_x, device cons
 }
 #endif
 
-#define LATENT_BATCH_ROWS(project, up) \
-  if (desc.z <= 8u)       project<up, 8>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else if (desc.z <= 16u) project<up, 16>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else if (desc.z <= 32u) project<up, 32>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else if (desc.z <= 48u) project<up, 48>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else                    project<up, 64>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y);
+#define LATENT_BATCH_ROWS(project, up, mis) \
+  if (desc.z <= 8u)       project<up, 8>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y, mis); \
+  else if (desc.z <= 16u) project<up, 16>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y, mis); \
+  else if (desc.z <= 32u) project<up, 32>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y, mis); \
+  else if (desc.z <= 48u) project<up, 48>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y, mis); \
+  else                    project<up, 64>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y, mis);
 
 #define LATENT_BATCH(name, up, project) \
 kernel void name(device bfloat *x [[buffer(0)]], device const uchar *weight [[buffer(1)]], \
@@ -2177,7 +2279,7 @@ kernel void name(device bfloat *x [[buffer(0)]], device const uchar *weight [[bu
   device const uchar *es = scale + ulong(desc.x) * kScales; \
   device bfloat *rx = x + ulong(desc.y) * inputs; \
   const uint col0 = g.x * LatentBatchStage<up>::columns(); \
-  LATENT_BATCH_ROWS(project, up) \
+  LATENT_BATCH_ROWS(project, up, 0u) \
 }
 
 #define LATENT_BATCH_STREAMED(name, up, project) \
@@ -2190,10 +2292,11 @@ kernel void name(device bfloat *x [[buffer(0)]], device const uint *slot_table [
   const uint4 desc = tile_descs[2 + g.y]; \
   constexpr uint inputs = up ? LATENT_WIDTH : LATENT_HIDDEN; \
   device const uchar *ep, *es; \
-  latent_streamed_ptrs<up>(slot_table, chunk_addrs, desc.x, ep, es); \
+  uint mis = 0u; \
+  latent_streamed_ptrs<up>(slot_table, chunk_addrs, desc.x, ep, es, mis); \
   device bfloat *rx = x + ulong(desc.y) * inputs; \
   const uint col0 = g.x * LatentBatchStage<up>::columns(); \
-  LATENT_BATCH_ROWS(project, up) \
+  LATENT_BATCH_ROWS(project, up, mis) \
 }
 
 LATENT_BATCH(latent_expand_batch_apple7_8, true, latent_batch_m_apple7_8)

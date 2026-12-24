@@ -110,7 +110,8 @@ struct TextDraftRowParams {
   uint32_t seed_lo;
   uint32_t seed_hi;
   uint32_t write_logits;
-  uint32_t pad[3];
+  float cutoff_offset;
+  uint32_t pad[2];
 };
 
 struct TextLogitsArgmaxParams {

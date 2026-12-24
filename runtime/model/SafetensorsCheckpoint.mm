@@ -194,6 +194,12 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
         impl_->files.push_back(std::move(file));
       }
     }
+    if (contents == SourceContents::Files && !impl_->files.empty()) {
+      std::vector<WeightSource *> raw;
+      raw.reserve(impl_->files.size());
+      for (const auto &f : impl_->files) raw.push_back(f.get());
+      configureWeightSourceStriping(raw);
+    }
   }
   if (!manifest) return;
   // A projection must have one source. Reject a second spelling that

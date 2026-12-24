@@ -59,6 +59,15 @@ struct ExpertStoreStats final {
     LatencyStats pickup, work, resume;
   };
   Use uses[2];
+  struct StorageDevice final {
+    uint32_t id = 0;
+    std::string role;
+    bool online = true;
+    uint64_t readBytes = 0;
+    double ewmaGibPerSec = 0.0;
+    uint64_t failovers = 0;
+  };
+  std::vector<StorageDevice> storageDevices;
   // Why a load failed, which fails every later load too; empty while none
   // has.
   std::string failure;

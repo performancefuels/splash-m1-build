@@ -30,7 +30,9 @@
 // tasks hold, may go on a reader that holds the readers' lock, so a task
 // owns nothing that owns the readers.
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +41,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -49,6 +52,8 @@ namespace splash::model {
 // many in flight (random 4 KiB pieces: 230K a second from thirty-two
 // threads on an M5 Pro, 168K from sixteen).
 inline constexpr unsigned kSsdReaders = 32;
+inline constexpr unsigned kExternalSsdReaders = 8;
+inline constexpr uint32_t kMaxReaderDevices = 4;
 
 class SsdReaders final {
 public:
@@ -70,6 +75,7 @@ public:
     // Its first failure, or null.
     [[nodiscard]] std::exception_ptr failure() const;
     [[nodiscard]] Tally tally() const;
+    [[nodiscard]] uint64_t elapsedNanoseconds() const noexcept;
 
   private:
     friend class SsdReaders;
@@ -104,6 +110,7 @@ public:
     // count_, or the tasks taken before stop().
     std::atomic<size_t> limit_;
     std::atomic<uint64_t> retries_{0};
+    std::atomic<int64_t> startedNs_{0}, endedNs_{0};
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::vector<std::pair<size_t, std::exception_ptr>> failures_;
@@ -121,6 +128,11 @@ public:
   // failure once every task ended, and counts its retries and failures in
   // `tally`, if any.
   void run(size_t count, const Task &task, Tally *tally = nullptr);
+  // Dispatches tasks across isolated per-controller reader queues (device 0 primary ANS2 +
+  // lazily initialized 8-thread external USB4/TB4 controller pools 1..3) concurrently.
+  void runStriped(size_t count, const std::function<uint32_t(size_t)> &deviceOf, const Task &task,
+                  std::span<uint64_t> deviceElapsedNs = {});
+  [[nodiscard]] SsdReaders &devicePool(uint32_t deviceId);
   // Runs task(i) for every i below count now, as run() does, and returns the
   // batch once every task ended, its failures its own (Batch::failed).
   [[nodiscard]] std::shared_ptr<Batch> runBatch(size_t count, Task task);
@@ -154,6 +166,7 @@ public:
   }
 
 private:
+  SsdReaders(unsigned readers, std::shared_ptr<std::atomic<unsigned>> sharedRunning);
   void readerLoop();
   // Runs the batch's tasks on this thread until none is left, or, from the
   // background, until a batch runs now.
@@ -161,6 +174,8 @@ private:
   // Runs `batch` now: queued ahead of the background, here and on the
   // readers.
   void runNow(const std::shared_ptr<Batch> &batch);
+  [[nodiscard]] std::shared_ptr<Batch> enqueueNow(size_t count, Task task, bool callerHelps);
+  void completeNow(const std::shared_ptr<Batch> &batch, bool callerHelps);
   void attempt(Batch &batch, size_t index);
   // Wakes up to `count` readers for a batch queued under mutex_.
   void wakeReaders(size_t count);
@@ -170,9 +185,11 @@ private:
   std::deque<std::shared_ptr<Batch>> now_, background_;
   // Batches running now, from their start until their last task ended,
   // shared with criticalBusyProbe().
-  const std::shared_ptr<std::atomic<unsigned>> running_ = std::make_shared<std::atomic<unsigned>>(0);
+  const std::shared_ptr<std::atomic<unsigned>> running_;
   bool stopping_ = false;
   std::vector<std::thread> threads_;
+  std::mutex extMutex_;
+  std::array<std::unique_ptr<SsdReaders>, kMaxReaderDevices> extPools_;
 };
 
 } // namespace splash::model

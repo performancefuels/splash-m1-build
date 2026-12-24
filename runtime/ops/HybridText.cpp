@@ -1083,6 +1083,24 @@ void HybridText::logitsArgmax(CommandGraph &graph, const MetalBuffer &logits, co
   graph.add("prediction_argmax_pairs", {values, indices, idsOut}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
 }
 
+void HybridText::logitsGumbelArgmax(CommandGraph &graph, const MetalBuffer &logits, const MetalBuffer &summaries,
+                                    const MetalBuffer &draftRowParams, const MetalBuffer &idsOut, uint32_t rows,
+                                    uint32_t outputs) const {
+  if (!rows || rows > capacity_) throw std::invalid_argument("invalid logits Gumbel argmax rows");
+  requireBytes(logits, uint64_t{rows} * outputs * 4, "logits Gumbel argmax input");
+  requireBytes(summaries, uint64_t{rows} * sizeof(TextLogitsSummary), "logits Gumbel argmax summaries");
+  requireBytes(draftRowParams, uint64_t{rows} * sizeof(TextDraftRowParams), "logits Gumbel argmax row params");
+  requireBytes(idsOut, uint64_t{rows} * 4, "logits Gumbel argmax ids");
+  constexpr uint32_t groups = TEXT_FILTER_GROUPS;
+  const uint64_t bytes = uint64_t{rows} * groups * 4;
+  requireBytes(streams, bytes * 2, "logits Gumbel argmax scratch");
+  auto values = backend_.view(streams, 0, bytes);
+  auto indices = backend_.view(streams, bytes, bytes);
+  graph.add("text_logits_row_gumbel_argmax", {logits, summaries, draftRowParams, values, indices},
+            TextLogitsArgmaxParams{outputs, rows, groups}, {groups, rows, 1}, {256, 1, 1});
+  graph.add("prediction_argmax_pairs", {values, indices, idsOut}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
+}
+
 void HybridText::filterLogits(CommandGraph &graph, const MetalBuffer &logits, const MetalBuffer &filterRows,
                               const MetalBuffer &summaries, const MetalBuffer &tgSums, const MetalBuffer &candidates,
                               uint32_t rows, uint32_t outputs) const {
